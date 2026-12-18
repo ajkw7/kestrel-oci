@@ -1,0 +1,28 @@
+apiVersion: kestrel.io/v1alpha1
+kind: MicroWorkload
+metadata:
+  name: web-api
+  namespace: default
+spec:
+  image: alpine:3.20
+  replicas: 2
+  command:
+    - /bin/sh
+    - -c
+    - "echo kestrel-workload-ready; sleep 3600"
+  hostnamePrefix: web-api
+  env:
+    - name: APP_ENV
+      value: production
+  resources:
+    cpu: "500m"
+    memory: "256Mi"
+    pidsMax: 64
+  namespaces:
+    pid: true
+    mount: true
+    ipc: true
+    uts: true
+    network: true
+    rootless: false
+  restartPolicy: Always

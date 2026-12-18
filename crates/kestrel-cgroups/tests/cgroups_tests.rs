@@ -1,0 +1,119 @@
+use kestrel_cgroups::{
+    cpu_millis_to_quota, parse_cpu_millis, parse_memory_bytes, CgroupError, CgroupManager,
+    IoDeviceLimit, ResourceLimits, DEFAULT_CPU_PERIOD_US,
+};
+use std::fs;
+use tempfile::TempDir;
+
+#[test]
+fn parses_cpu_quantities() -> Result<(), CgroupError> {
+    assert_eq!(parse_cpu_millis("500m")?, 500);
+    assert_eq!(parse_cpu_millis("250m")?, 250);
+    assert_eq!(parse_cpu_millis("1")?, 1000);
+    assert_eq!(parse_cpu_millis("1.5")?, 1500);
+    assert_eq!(parse_cpu_millis("0.25")?, 250);
+    assert_eq!(cpu_millis_to_quota(500, DEFAULT_CPU_PERIOD_US)?, (50_000, 100_000));
+    assert!(parse_cpu_millis("").is_err());
+    assert!(parse_cpu_millis("0m").is_err());
+    assert!(parse_cpu_millis("-1").is_err());
+    Ok(())
+}
+
+#[test]
+fn parses_memory_quantities() -> Result<(), CgroupError> {
+    assert_eq!(parse_memory_bytes("1048576")?, 1_048_576);
+    assert_eq!(parse_memory_bytes("128Ki")?, 128 * 1024);
+    assert_eq!(parse_memory_bytes("256Mi")?, 256 * 1024 * 1024);
+    assert_eq!(parse_memory_bytes("1Gi")?, 1024 * 1024 * 1024);
+    assert_eq!(parse_memory_bytes("1Ti")?, 1024u64 * 1024 * 1024 * 1024);
+    assert_eq!(parse_memory_bytes("512M")?, 512_000_000);
+    assert_eq!(parse_memory_bytes("2G")?, 2_000_000_000);
+    assert!(parse_memory_bytes("10Xb").is_err());
+    assert!(parse_memory_bytes("Mi").is_err());
+    Ok(())
+}
+
+#[test]
+fn rejects_path_traversal_container_ids() {
+    let mgr = CgroupManager::with_root("/tmp/fake", "kestrel.slice");
+    assert!(mgr.container_path("../escape").is_err());
+    assert!(mgr.container_path("a/b").is_err());
+    assert!(mgr.container_path("..").is_err());
+    assert!(mgr.container_path("").is_err());
+    assert!(mgr.container_path("web-01_test.v1").is_ok());
+}
+
+#[test]
+fn full_cgroup_v2_lifecycle_in_tempdir() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    fs::write(tmp.path().join("cgroup.controllers"), "cpu memory pids\n")?;
+
+    let mgr = CgroupManager::with_root(tmp.path(), "kestrel.slice");
+    let mut limits = ResourceLimits::from_k8s_spec(Some("500m"), Some("256Mi"), Some(64))?;
+    limits.cpu_weight = Some(200);
+    limits.memory_high_bytes = Some(200 * 1024 * 1024);
+    limits.memory_swap_max_bytes = Some(0);
+    limits.io_limits.push(IoDeviceLimit {
+        major: 8,
+        minor: 0,
+        rbps: Some(10_485_760),
+        wbps: Some(5_242_880),
+        riops: None,
+        wiops: None,
+    });
+
+    let cgroup_dir = mgr.create("ctr-1", &limits)?;
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("cgroup.subtree_control"))?,
+        "+cpu +memory +pids\n"
+    );
+    assert_eq!(fs::read_to_string(cgroup_dir.join("cpu.max"))?, "50000 100000\n");
+    assert_eq!(fs::read_to_string(cgroup_dir.join("cpu.weight"))?, "200\n");
+    assert_eq!(
+        fs::read_to_string(cgroup_dir.join("memory.max"))?,
+        format!("{}\n", 256 * 1024 * 1024)
+    );
+    assert_eq!(
+        fs::read_to_string(cgroup_dir.join("memory.high"))?,
+        format!("{}\n", 200 * 1024 * 1024)
+    );
+    assert_eq!(fs::read_to_string(cgroup_dir.join("memory.swap.max"))?, "0\n");
+    assert_eq!(fs::read_to_string(cgroup_dir.join("pids.max"))?, "64\n");
+    assert_eq!(
+        fs::read_to_string(cgroup_dir.join("io.max"))?,
+        "8:0 rbps=10485760 wbps=5242880\n"
+    );
+
+    mgr.add_pid("ctr-1", 4242)?;
+    assert_eq!(fs::read_to_string(cgroup_dir.join("cgroup.procs"))?, "4242\n");
+
+    mgr.set_frozen("ctr-1", true)?;
+    assert_eq!(fs::read_to_string(cgroup_dir.join("cgroup.freeze"))?, "1\n");
+
+    mgr.kill_all("ctr-1")?;
+    assert_eq!(fs::read_to_string(cgroup_dir.join("cgroup.kill"))?, "1\n");
+
+    fs::write(
+        cgroup_dir.join("cpu.stat"),
+        "usage_usec 12000\nuser_usec 8000\nsystem_usec 4000\nnr_periods 10\nnr_throttled 2\nthrottled_usec 500\n",
+    )?;
+    fs::write(cgroup_dir.join("memory.current"), "67108864\n")?;
+    fs::write(cgroup_dir.join("memory.events"), "low 0\noom 1\noom_kill 1\n")?;
+    fs::write(cgroup_dir.join("pids.current"), "7\n")?;
+
+    let stats = mgr.read_stats("ctr-1")?;
+    assert_eq!(stats.cpu_usage_usec, 12_000);
+    assert_eq!(stats.cpu_user_usec, 8_000);
+    assert_eq!(stats.cpu_system_usec, 4_000);
+    assert_eq!(stats.nr_periods, 10);
+    assert_eq!(stats.nr_throttled, 2);
+    assert_eq!(stats.throttled_usec, 500);
+    assert_eq!(stats.memory_current_bytes, 67_108_864);
+    assert_eq!(stats.oom_events, 1);
+    assert_eq!(stats.oom_kill_events, 1);
+    assert_eq!(stats.pids_current, 7);
+
+    mgr.destroy("ctr-1")?;
+    assert!(!cgroup_dir.exists());
+    Ok(())
+}
