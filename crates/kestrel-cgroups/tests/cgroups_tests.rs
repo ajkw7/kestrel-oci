@@ -117,3 +117,78 @@ fn full_cgroup_v2_lifecycle_in_tempdir() -> Result<(), Box<dyn std::error::Error
     assert!(!cgroup_dir.exists());
     Ok(())
 }
+
+#[test]
+fn resolves_oci_cgroupfs_and_systemd_paths() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let mgr = CgroupManager::with_root(tmp.path(), "kestrel.slice");
+
+    // Empty falls back to default container path.
+    assert_eq!(
+        mgr.resolve_oci_cgroup_path("", false, "ctr-fallback")?,
+        tmp.path().join("kestrel.slice").join("ctr-fallback")
+    );
+
+    // cgroupfs path.
+    assert_eq!(
+        mgr.resolve_oci_cgroup_path("/kubepods/burstable/pod123/ctr456", false, "fallback")?,
+        tmp.path()
+            .join("kubepods")
+            .join("burstable")
+            .join("pod123")
+            .join("ctr456")
+    );
+
+    // Hierarchical systemd slice:prefix:name path.
+    assert_eq!(
+        mgr.resolve_oci_cgroup_path(
+            "kubepods-burstable-pod123.slice:cri-containerd:ctr456",
+            true,
+            "fallback"
+        )?,
+        tmp.path()
+            .join("kubepods.slice")
+            .join("kubepods-burstable.slice")
+            .join("kubepods-burstable-pod123.slice")
+            .join("cri-containerd-ctr456.scope")
+    );
+
+    // Single-segment systemd slice.
+    assert_eq!(
+        mgr.resolve_oci_cgroup_path("system.slice:kestrel:abc", true, "fallback")?,
+        tmp.path()
+            .join("system.slice")
+            .join("kestrel-abc.scope")
+    );
+
+    // Reject traversal attempts.
+    assert!(mgr
+        .resolve_oci_cgroup_path("/kubepods/../escape", false, "fallback")
+        .is_err());
+    assert!(mgr
+        .resolve_oci_cgroup_path("kubepods.slice:cri:../bad", true, "fallback")
+        .is_err());
+    assert!(mgr
+        .resolve_oci_cgroup_path("a\0b", false, "fallback")
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn path_based_create_pids_and_destroy() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let mgr = CgroupManager::with_root(tmp.path(), "kestrel.slice");
+    let target = mgr.resolve_oci_cgroup_path("/kubepods/besteffort/pod1/c1", false, "c1")?;
+    let limits = ResourceLimits::from_k8s_spec(Some("100m"), Some("32Mi"), Some(16))?;
+
+    let created = mgr.create_at(&target, &limits)?;
+    assert_eq!(created, target);
+    assert!(created.join("memory.max").exists());
+
+    mgr.add_pid_at(&created, 1234)?;
+    assert_eq!(mgr.read_pids_at(&created)?, vec![1234]);
+
+    mgr.destroy_at(&created)?;
+    assert!(!created.exists());
+    Ok(())
+}

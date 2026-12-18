@@ -13,6 +13,9 @@ pub enum CgroupError {
     #[error("invalid container id '{0}': must be non-empty and contain only [a-zA-Z0-9._-]")]
     InvalidContainerId(String),
 
+    #[error("invalid cgroup path '{0}'")]
+    InvalidCgroupPath(String),
+
     #[error("invalid CPU quantity '{0}': {1}")]
     InvalidCpuQuantity(String, String),
 

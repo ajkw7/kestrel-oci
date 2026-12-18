@@ -1,0 +1,74 @@
+name: ci
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+  go-operator:
+    name: Go Operator + kestreld E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
+
+      - name: Build kestreld daemon
+        run: cargo build --bin kestreld
+
+      - name: Go vet
+        working-directory: operator
+        run: go vet ./...
+
+      - name: Go tests (Unix, with race detector)
+        if: runner.os != 'Windows'
+        working-directory: operator
+        run: go test -race ./...
+
+      - name: Go tests (Windows)
+        if: runner.os == 'Windows'
+        working-directory: operator
+        run: go test ./...
+
+      - name: Operator CRD check
+        if: runner.os == 'Linux'
+        working-directory: operator
+        run: go run ./cmd/kestrel-operator crd
+
+      - name: Operator demo smoke test
+        if: runner.os == 'Linux'
+        working-directory: operator
+        run: go run ./cmd/kestrel-operator demo

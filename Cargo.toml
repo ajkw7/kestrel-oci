@@ -5,7 +5,7 @@ members = [
     "crates/kestrel-overlayfs",
     "crates/kestrel-oci",
     "crates/kestrel-runtime",
-    "crates/kestrel-operator",
+    "crates/kestrel-daemon",
     "crates/kestrel-cli",
 ]
 
@@ -27,7 +27,7 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-stream = { version = "0.1", features = ["sync", "net"] }
 futures-util = "0.3"
 bytes = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
@@ -37,11 +37,14 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tempfile = "3"
 
+tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost"] }
+tonic-build = "0.12"
+prost = "0.13"
+protoc-bin-vendored = "3"
 kestrel-cgroups = { path = "crates/kestrel-cgroups" }
 kestrel-overlayfs = { path = "crates/kestrel-overlayfs" }
 kestrel-oci = { path = "crates/kestrel-oci", default-features = false }
 kestrel-runtime = { path = "crates/kestrel-runtime" }
-kestrel-operator = { path = "crates/kestrel-operator", default-features = false }
 
 [workspace.lints.rust]
 warnings = "deny"

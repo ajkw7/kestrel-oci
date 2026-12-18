@@ -61,6 +61,32 @@ spec:
                     - Always
                     - OnFailure
                     - Never
+                env:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - name
+                      - value
+                    properties:
+                      name:
+                        type: string
+                      value:
+                        type: string
+                volumes:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - hostPath
+                      - containerPath
+                    properties:
+                      hostPath:
+                        type: string
+                      containerPath:
+                        type: string
+                      readOnly:
+                        type: boolean
                 resources:
                   type: object
                   properties:
@@ -99,3 +125,35 @@ spec:
                   type: integer
                 imageDigest:
                   type: string
+                lastReconcileTime:
+                  type: string
+                containers:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      containerId:
+                        type: string
+                      status:
+                        type: string
+                      pid:
+                        type: integer
+                      imageDigest:
+                        type: string
+                      specHash:
+                        type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string

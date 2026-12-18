@@ -1,0 +1,11 @@
+# Add this section to /etc/containerd/config.toml on each Kubernetes node
+# after installing `kestrel-runc` to /usr/local/bin/kestrel-runc.
+#
+# Restart containerd afterward:
+#   sudo systemctl restart containerd
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kestrel]
+  runtime_type = "io.containerd.runc.v2"
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kestrel.options]
+    BinaryName = "/usr/local/bin/kestrel-runc"
+    SystemdCgroup = true

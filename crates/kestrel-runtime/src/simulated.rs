@@ -1,5 +1,5 @@
 use chrono::Utc;
-use kestrel_cgroups::{CgroupManager, CgroupStats};
+use kestrel_cgroups::{CgroupManager, CgroupStats, ResourceLimits};
 use kestrel_overlayfs::{OverlayLayout, OverlayManager, SimulatedOverlayBackend};
 use std::fs;
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::spec::{ContainerCreateConfig, OciSpec};
 use crate::state::{ContainerStatus, OciState, StateStore};
-use crate::{ContainerRuntime, RuntimeError};
+use crate::{ContainerRuntime, CreateFromBundleOpts, ExecOutput, ExecSpec, RuntimeError};
 
 static NEXT_SIM_PID: AtomicU32 = AtomicU32::new(10_000);
 
@@ -47,6 +47,7 @@ impl SimulatedContainerRuntime {
         state.status = ContainerStatus::Stopped;
         state.exit_code = Some(exit_code);
         state.pid = None;
+        state.finished_at = Some(Utc::now().to_rfc3339());
         self.state_store.save(&state)?;
         let log_path = self.state_store.stdout_log_path(id)?;
         let prev = fs::read_to_string(&log_path).unwrap_or_default();
@@ -56,10 +57,21 @@ impl SimulatedContainerRuntime {
         );
         Ok(state)
     }
+
+    fn seed_sim_cgroup_stats(&self, cgroup_dir: &std::path::Path, pid: u32) -> Result<(), RuntimeError> {
+        self.cgroup_manager.add_pid_at(cgroup_dir, pid)?;
+        let _ = fs::write(cgroup_dir.join("pids.current"), "1\n");
+        let _ = fs::write(cgroup_dir.join("memory.current"), "1048576\n");
+        let _ = fs::write(
+            cgroup_dir.join("cpu.stat"),
+            "usage_usec 1500\nuser_usec 1000\nsystem_usec 500\n",
+        );
+        Ok(())
+    }
 }
 
 impl ContainerRuntime for SimulatedContainerRuntime {
-    fn run_container(&self, cfg: ContainerCreateConfig) -> Result<OciState, RuntimeError> {
+    fn create_container(&self, cfg: ContainerCreateConfig) -> Result<OciState, RuntimeError> {
         StateStore::validate_id(&cfg.id)?;
         let container_dir = self.state_store.container_dir(&cfg.id)?;
         if container_dir.join("state.json").exists() {
@@ -93,32 +105,13 @@ impl ContainerRuntime for SimulatedContainerRuntime {
         // 3. Create cgroup v2 directory and apply real resource limits.
         let cgroup_dir = self.cgroup_manager.create(&cfg.id, &cfg.resources)?;
         let pid = NEXT_SIM_PID.fetch_add(1, Ordering::Relaxed);
-        self.cgroup_manager.add_pid(&cfg.id, pid)?;
-        let _ = fs::write(cgroup_dir.join("pids.current"), "1\n");
-        let _ = fs::write(cgroup_dir.join("memory.current"), "1048576\n");
-        let _ = fs::write(
-            cgroup_dir.join("cpu.stat"),
-            "usage_usec 1500\nuser_usec 1000\nsystem_usec 500\n",
-        );
+        self.seed_sim_cgroup_stats(&cgroup_dir, pid)?;
 
-        // 4. Write realistic startup logs.
-        let stdout_log = format!(
-            "[kestrel-sim] started container={} pid={} image={} cmd={:?} hostname={} rootfs={}\n",
-            cfg.id,
-            pid,
-            cfg.image.reference,
-            spec.process.args,
-            spec.hostname,
-            layout.merged_dir.display()
-        );
-        fs::write(self.state_store.stdout_log_path(&cfg.id)?, stdout_log).map_err(|source| {
-            RuntimeError::Io {
-                path: container_dir.display().to_string(),
-                source,
-            }
-        })?;
-
-        // 5. Persist Running state.
+        // 4. Persist Created state.
+        let sandbox_id = cfg
+            .annotations
+            .get("io.kubernetes.cri.sandbox-id")
+            .cloned();
         let mut state = OciState::new(
             cfg.id,
             container_dir,
@@ -127,12 +120,131 @@ impl ContainerRuntime for SimulatedContainerRuntime {
             cfg.annotations,
             Utc::now().to_rfc3339(),
         );
-        state.status = ContainerStatus::Running;
+        state.status = ContainerStatus::Created;
         state.pid = Some(pid);
         state.cgroup_path = Some(cgroup_dir);
         state.overlay_merged = Some(layout.merged_dir);
+        state.sandbox_id = sandbox_id;
         self.state_store.save(&state)?;
         Ok(state)
+    }
+
+    fn create_from_bundle(&self, opts: CreateFromBundleOpts) -> Result<OciState, RuntimeError> {
+        StateStore::validate_id(&opts.id)?;
+        let container_dir = self.state_store.container_dir(&opts.id)?;
+        if container_dir.join("state.json").exists() {
+            return Err(RuntimeError::AlreadyExists(opts.id));
+        }
+
+        let spec = OciSpec::load_from_bundle(&opts.bundle)?;
+        if spec.process.args.is_empty() {
+            return Err(RuntimeError::EmptyCommand);
+        }
+
+        fs::create_dir_all(&container_dir).map_err(|source| RuntimeError::Io {
+            path: container_dir.display().to_string(),
+            source,
+        })?;
+
+        let cgroup_target = self.cgroup_manager.resolve_oci_cgroup_path(
+            spec.linux.cgroups_path.as_deref().unwrap_or(""),
+            opts.systemd_cgroup,
+            &opts.id,
+        )?;
+        let cgroup_dir = self
+            .cgroup_manager
+            .create_at(&cgroup_target, &spec.linux.resources)?;
+        let pid = NEXT_SIM_PID.fetch_add(1, Ordering::Relaxed);
+        self.seed_sim_cgroup_stats(&cgroup_dir, pid)?;
+
+        if let Some(pid_file) = opts.pid_file {
+            if let Some(parent) = pid_file.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|source| RuntimeError::Io {
+                        path: parent.display().to_string(),
+                        source,
+                    })?;
+                }
+            }
+            fs::write(&pid_file, format!("{pid}")).map_err(|source| RuntimeError::Io {
+                path: pid_file.display().to_string(),
+                source,
+            })?;
+        }
+
+        let image = spec
+            .annotations
+            .get("io.kubernetes.cri.image-name")
+            .cloned()
+            .unwrap_or_else(|| "oci-bundle".to_string());
+        let sandbox_id = spec
+            .annotations
+            .get("io.kubernetes.cri.sandbox-id")
+            .cloned();
+
+        let mut state = OciState::new(
+            opts.id,
+            opts.bundle,
+            image,
+            String::new(),
+            spec.annotations,
+            Utc::now().to_rfc3339(),
+        );
+        state.status = ContainerStatus::Created;
+        state.pid = Some(pid);
+        state.cgroup_path = Some(cgroup_dir);
+        state.overlay_merged = Some(spec.root.path);
+        state.external_rootfs = true;
+        state.sandbox_id = sandbox_id;
+        self.state_store.save(&state)?;
+        Ok(state)
+    }
+
+    fn start_container(&self, id: &str) -> Result<OciState, RuntimeError> {
+        let mut state = self.state_store.get(id)?;
+        if state.status != ContainerStatus::Created {
+            return Err(RuntimeError::InvalidState(format!(
+                "container '{id}' is {:?}, expected Created",
+                state.status
+            )));
+        }
+
+        let (args, hostname) = {
+            let config_path = state.bundle.join("config.json");
+            if let Ok(spec) = OciSpec::load_from_bundle(&state.bundle) {
+                (spec.process.args, spec.hostname)
+            } else {
+                let _ = config_path;
+                (Vec::new(), String::new())
+            }
+        };
+
+        let pid = state.pid.unwrap_or(0);
+        let rootfs = state
+            .overlay_merged
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let stdout_log = format!(
+            "[kestrel-sim] started container={} pid={} image={} cmd={:?} hostname={} rootfs={}\n",
+            state.id, pid, state.image, args, hostname, rootfs
+        );
+        fs::write(self.state_store.stdout_log_path(&state.id)?, stdout_log).map_err(|source| {
+            RuntimeError::Io {
+                path: state.id.clone(),
+                source,
+            }
+        })?;
+
+        state.status = ContainerStatus::Running;
+        state.started_at = Some(Utc::now().to_rfc3339());
+        self.state_store.save(&state)?;
+        Ok(state)
+    }
+
+    fn run_container(&self, cfg: ContainerCreateConfig) -> Result<OciState, RuntimeError> {
+        let created = self.create_container(cfg)?;
+        self.start_container(&created.id)
     }
 
     fn stop_container(&self, id: &str, _timeout_secs: u64) -> Result<OciState, RuntimeError> {
@@ -140,12 +252,40 @@ impl ContainerRuntime for SimulatedContainerRuntime {
         if state.status == ContainerStatus::Stopped {
             return Ok(state);
         }
-        let _ = self.cgroup_manager.kill_all(id);
+        if let Some(ref cg) = state.cgroup_path {
+            let _ = self.cgroup_manager.kill_all_at(cg);
+        } else {
+            let _ = self.cgroup_manager.kill_all(id);
+        }
         state.status = ContainerStatus::Stopped;
         state.pid = None;
         state.exit_code = Some(0);
+        state.finished_at = Some(Utc::now().to_rfc3339());
         self.state_store.save(&state)?;
         Ok(state)
+    }
+
+    fn kill_container(&self, id: &str, signal: i32, _all: bool) -> Result<(), RuntimeError> {
+        let mut state = self.state_store.get(id)?;
+        if state.status == ContainerStatus::Stopped {
+            return Err(RuntimeError::InvalidState(format!(
+                "container '{id}' is already stopped"
+            )));
+        }
+        if signal == 0 {
+            return Ok(());
+        }
+        if matches!(signal, 2 | 3 | 9 | 15) {
+            if let Some(ref cg) = state.cgroup_path {
+                let _ = self.cgroup_manager.kill_all_at(cg);
+            }
+            state.status = ContainerStatus::Stopped;
+            state.pid = None;
+            state.exit_code = Some(if signal == 15 { 0 } else { 128 + signal });
+            state.finished_at = Some(Utc::now().to_rfc3339());
+            self.state_store.save(&state)?;
+        }
+        Ok(())
     }
 
     fn delete_container(&self, id: &str, force: bool) -> Result<(), RuntimeError> {
@@ -160,10 +300,21 @@ impl ContainerRuntime for SimulatedContainerRuntime {
             let _ = self.stop_container(id, 5)?;
         }
 
-        let _ = self.cgroup_manager.destroy(id);
-        let overlay_base = state.bundle.join("overlay");
-        let layout = OverlayLayout::new(overlay_base, Vec::new());
-        let _ = self.overlay_manager.unmount_and_cleanup(&layout);
+        if let Some(ref cg) = state.cgroup_path {
+            let _ = self.cgroup_manager.destroy_at(cg);
+        } else {
+            let _ = self.cgroup_manager.destroy(id);
+        }
+
+        if !state.external_rootfs {
+            let overlay_base = state.bundle.join("overlay");
+            let layout = OverlayLayout::new(overlay_base, Vec::new());
+            let _ = self.overlay_manager.unmount_and_cleanup(&layout);
+        }
+
+        if let Ok(sock) = self.state_store.start_socket_path(id) {
+            let _ = fs::remove_file(sock);
+        }
         self.state_store.delete(id)?;
         Ok(())
     }
@@ -197,7 +348,80 @@ impl ContainerRuntime for SimulatedContainerRuntime {
     }
 
     fn container_stats(&self, id: &str) -> Result<CgroupStats, RuntimeError> {
-        let _ = self.state_store.get(id)?;
-        Ok(self.cgroup_manager.read_stats(id)?)
+        let state = self.state_store.get(id)?;
+        if let Some(ref cg) = state.cgroup_path {
+            Ok(self.cgroup_manager.read_stats_at(cg)?)
+        } else {
+            Ok(self.cgroup_manager.read_stats(id)?)
+        }
+    }
+
+    fn update_resources(&self, id: &str, limits: &ResourceLimits) -> Result<(), RuntimeError> {
+        let state = self.state_store.get(id)?;
+        let cg_dir = match state.cgroup_path {
+            Some(p) => p,
+            None => self.cgroup_manager.container_path(id)?,
+        };
+        Ok(self.cgroup_manager.apply_limits(&cg_dir, limits)?)
+    }
+
+    fn exec_in_container(&self, id: &str, spec: ExecSpec) -> Result<ExecOutput, RuntimeError> {
+        let state = self.state_store.get(id)?;
+        if state.status != ContainerStatus::Running {
+            return Err(RuntimeError::InvalidState(format!(
+                "container '{id}' is {:?}, expected Running",
+                state.status
+            )));
+        }
+        if spec.args.is_empty() {
+            return Err(RuntimeError::EmptyCommand);
+        }
+
+        let cmd = spec.args[0].as_str();
+        let output = if cmd == "echo" || cmd == "/bin/echo" {
+            let line = format!("{}\n", spec.args[1..].join(" "));
+            ExecOutput {
+                stdout: line.into_bytes(),
+                stderr: Vec::new(),
+                exit_code: 0,
+            }
+        } else if cmd == "true" || cmd == "/bin/true" {
+            ExecOutput {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                exit_code: 0,
+            }
+        } else if cmd == "false" || cmd == "/bin/false" {
+            ExecOutput {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                exit_code: 1,
+            }
+        } else if (cmd == "sh" || cmd == "/bin/sh")
+            && spec.args.get(1).map(String::as_str) == Some("-c")
+        {
+            let script = spec.args.get(2).map(String::as_str).unwrap_or("");
+            if let Some(rest) = script.strip_prefix("echo ") {
+                let cleaned = rest.trim_matches('"').trim_matches('\'');
+                ExecOutput {
+                    stdout: format!("{cleaned}\n").into_bytes(),
+                    stderr: Vec::new(),
+                    exit_code: 0,
+                }
+            } else {
+                ExecOutput {
+                    stdout: format!("[kestrel-sim] exec {script}\n").into_bytes(),
+                    stderr: Vec::new(),
+                    exit_code: 0,
+                }
+            }
+        } else {
+            ExecOutput {
+                stdout: format!("[kestrel-sim] exec {}\n", spec.args.join(" ")).into_bytes(),
+                stderr: Vec::new(),
+                exit_code: 0,
+            }
+        };
+        Ok(output)
     }
 }
