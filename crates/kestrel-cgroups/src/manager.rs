@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::quantity::{cpu_millis_to_quota, parse_cpu_millis, parse_memory_bytes, DEFAULT_CPU_PERIOD_US};
 use crate::stats::CgroupStats;
@@ -190,26 +190,116 @@ impl CgroupManager {
         Ok(enabled)
     }
 
+    /// Resolve an OCI `linux.cgroupsPath` (cgroupfs or systemd `slice:prefix:name`) under `cgroup_root`.
+    pub fn resolve_oci_cgroup_path(
+        &self,
+        cgroups_path: &str,
+        systemd_cgroup: bool,
+        fallback_id: &str,
+    ) -> Result<PathBuf, CgroupError> {
+        let trimmed = cgroups_path.trim();
+        if trimmed.is_empty() {
+            return self.container_path(fallback_id);
+        }
+        if trimmed.contains('\0') {
+            return Err(CgroupError::InvalidCgroupPath(cgroups_path.to_string()));
+        }
+
+        if systemd_cgroup {
+            let parts: Vec<&str> = trimmed.split(':').collect();
+            if parts.len() == 3 {
+                let (slice, prefix, name) = (parts[0], parts[1], parts[2]);
+                if slice.is_empty()
+                    || prefix.is_empty()
+                    || name.is_empty()
+                    || slice.contains('/')
+                    || prefix.contains('/')
+                    || name.contains('/')
+                    || slice.contains("..")
+                    || prefix.contains("..")
+                    || name.contains("..")
+                {
+                    return Err(CgroupError::InvalidCgroupPath(cgroups_path.to_string()));
+                }
+
+                let mut resolved = self.cgroup_root.clone();
+                if let Some(stem) = slice.strip_suffix(".slice") {
+                    if stem.is_empty() {
+                        return Err(CgroupError::InvalidCgroupPath(cgroups_path.to_string()));
+                    }
+                    let mut prefix_acc = String::new();
+                    for seg in stem.split('-') {
+                        if seg.is_empty() {
+                            return Err(CgroupError::InvalidCgroupPath(cgroups_path.to_string()));
+                        }
+                        if !prefix_acc.is_empty() {
+                            prefix_acc.push('-');
+                        }
+                        prefix_acc.push_str(seg);
+                        resolved.push(format!("{prefix_acc}.slice"));
+                    }
+                } else {
+                    resolved.push(slice);
+                }
+
+                resolved.push(format!("{prefix}-{name}.scope"));
+                return Ok(resolved);
+            }
+        }
+
+        let rel = trimmed.trim_start_matches('/');
+        if rel.is_empty() {
+            return Err(CgroupError::InvalidCgroupPath(cgroups_path.to_string()));
+        }
+        let mut resolved = self.cgroup_root.clone();
+        for comp in Path::new(rel).components() {
+            match comp {
+                Component::Normal(seg) => resolved.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(CgroupError::InvalidCgroupPath(cgroups_path.to_string()));
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Create a cgroup v2 directory at an explicit path, enabling subtree controllers on ancestors.
+    pub fn create_at(&self, dir: &Path, limits: &ResourceLimits) -> Result<PathBuf, CgroupError> {
+        limits.validate()?;
+        let desired = ["cpu", "memory", "pids", "io"];
+
+        if let Ok(rel) = dir.strip_prefix(&self.cgroup_root) {
+            let mut cur = self.cgroup_root.clone();
+            if cur.join("cgroup.controllers").exists() {
+                let _ = self.enable_subtree_controllers(&cur, &desired)?;
+            }
+            if let Some(parent_rel) = rel.parent() {
+                for comp in parent_rel.components() {
+                    if let Component::Normal(seg) = comp {
+                        cur.push(seg);
+                        create_dir_all(&cur)?;
+                        if cur.join("cgroup.controllers").exists() {
+                            let _ = self.enable_subtree_controllers(&cur, &desired)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        create_dir_all(dir)?;
+        self.apply_limits(dir, limits)?;
+        Ok(dir.to_path_buf())
+    }
+
     /// Create the container cgroup directory and apply resource limits.
     pub fn create(
         &self,
         container_id: &str,
         limits: &ResourceLimits,
     ) -> Result<PathBuf, CgroupError> {
-        limits.validate()?;
-
-        let slice = self.slice_path();
-        create_dir_all(&slice)?;
-        let desired = ["cpu", "memory", "pids", "io"];
-        if self.cgroup_root.join("cgroup.controllers").exists() {
-            let _ = self.enable_subtree_controllers(&self.cgroup_root, &desired)?;
-        }
-        let _ = self.enable_subtree_controllers(&slice, &desired)?;
-
         let dir = self.container_path(container_id)?;
-        create_dir_all(&dir)?;
-        self.apply_limits(&dir, limits)?;
-        Ok(dir)
+        self.create_at(&dir, limits)
     }
 
     /// Apply resource limits to an existing cgroup v2 directory.
@@ -250,10 +340,37 @@ impl CgroupManager {
         Ok(())
     }
 
+    /// Move a process into a cgroup directory by writing its PID to `cgroup.procs`.
+    pub fn add_pid_at(&self, dir: &Path, pid: u32) -> Result<(), CgroupError> {
+        write_string(&dir.join("cgroup.procs"), &format!("{pid}\n"))
+    }
+
     /// Move a process into this container's cgroup by writing its PID to `cgroup.procs`.
     pub fn add_pid(&self, container_id: &str, pid: u32) -> Result<(), CgroupError> {
         let dir = self.container_path(container_id)?;
-        write_string(&dir.join("cgroup.procs"), &format!("{pid}\n"))
+        self.add_pid_at(&dir, pid)
+    }
+
+    /// Read all PIDs currently listed in `cgroup.procs` for the given directory.
+    pub fn read_pids_at(&self, dir: &Path) -> Result<Vec<u32>, CgroupError> {
+        let path = dir.join("cgroup.procs");
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let content = read_string(&path)?;
+        let mut pids = Vec::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pid = trimmed.parse::<u32>().map_err(|e| CgroupError::ParseError {
+                path: path.display().to_string(),
+                reason: format!("invalid pid '{trimmed}': {e}"),
+            })?;
+            pids.push(pid);
+        }
+        Ok(pids)
     }
 
     /// Freeze or thaw all processes inside the container cgroup.
@@ -263,28 +380,46 @@ impl CgroupManager {
         write_string(&dir.join("cgroup.freeze"), value)
     }
 
+    /// Kill all processes inside an explicit cgroup directory using cgroup v2 `cgroup.kill`.
+    pub fn kill_all_at(&self, dir: &Path) -> Result<(), CgroupError> {
+        write_string(&dir.join("cgroup.kill"), "1\n")
+    }
+
     /// Kill all processes inside the container cgroup using cgroup v2 `cgroup.kill`.
     pub fn kill_all(&self, container_id: &str) -> Result<(), CgroupError> {
         let dir = self.container_path(container_id)?;
-        write_string(&dir.join("cgroup.kill"), "1\n")
+        self.kill_all_at(&dir)
+    }
+
+    /// Read current resource accounting statistics for an explicit cgroup directory.
+    pub fn read_stats_at(&self, dir: &Path) -> Result<CgroupStats, CgroupError> {
+        CgroupStats::read_from_dir(dir)
     }
 
     /// Read current resource accounting statistics for a container cgroup.
     pub fn read_stats(&self, container_id: &str) -> Result<CgroupStats, CgroupError> {
         let dir = self.container_path(container_id)?;
-        CgroupStats::read_from_dir(&dir)
+        self.read_stats_at(&dir)
+    }
+
+    /// Remove an explicit cgroup directory (uses `remove_dir` first for kernel cgroupfs).
+    pub fn destroy_at(&self, dir: &Path) -> Result<(), CgroupError> {
+        if !dir.exists() {
+            return Ok(());
+        }
+        if fs::remove_dir(dir).is_ok() {
+            return Ok(());
+        }
+        fs::remove_dir_all(dir).map_err(|source| CgroupError::Io {
+            path: dir.display().to_string(),
+            source,
+        })
     }
 
     /// Remove the container cgroup directory.
     pub fn destroy(&self, container_id: &str) -> Result<(), CgroupError> {
         let dir = self.container_path(container_id)?;
-        if !dir.exists() {
-            return Ok(());
-        }
-        fs::remove_dir_all(&dir).map_err(|source| CgroupError::Io {
-            path: dir.display().to_string(),
-            source,
-        })
+        self.destroy_at(&dir)
     }
 }
 

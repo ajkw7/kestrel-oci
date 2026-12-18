@@ -1,0 +1,194 @@
+syntax = "proto3";
+
+package kestrel.runtime.v1;
+
+option go_package = "github.com/ajkw7/kestrel-oci/operator/pkg/runtimepb;runtimepb";
+
+service RuntimeService {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc PullImage(PullImageRequest) returns (PullImageResponse);
+  rpc ListImages(ListImagesRequest) returns (ListImagesResponse);
+  rpc RemoveImage(RemoveImageRequest) returns (RemoveImageResponse);
+  rpc RunContainer(RunContainerRequest) returns (RunContainerResponse);
+  rpc StopContainer(StopContainerRequest) returns (StopContainerResponse);
+  rpc DeleteContainer(DeleteContainerRequest) returns (DeleteContainerResponse);
+  rpc ListContainers(ListContainersRequest) returns (ListContainersResponse);
+  rpc InspectContainer(InspectContainerRequest) returns (InspectContainerResponse);
+  rpc ContainerLogs(ContainerLogsRequest) returns (ContainerLogsResponse);
+  rpc ContainerStats(ContainerStatsRequest) returns (ContainerStatsResponse);
+  rpc SimulateCrash(SimulateCrashRequest) returns (SimulateCrashResponse);
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  string status = 1;
+  string runtime_mode = 2;
+  string version = 3;
+}
+
+message Platform {
+  string os = 1;
+  string architecture = 2;
+  optional string variant = 3;
+}
+
+message StoredImageInfo {
+  string reference = 1;
+  string manifest_digest = 2;
+  string config_digest = 3;
+  repeated string layer_digests = 4;
+  repeated string lower_dirs = 5;
+  uint64 total_size_bytes = 6;
+  Platform platform = 7;
+  string pulled_at = 8;
+}
+
+message PullImageRequest {
+  string image = 1;
+  bool insecure_http = 2;
+  string os = 3;
+  string architecture = 4;
+  optional string variant = 5;
+}
+
+message PullImageResponse {
+  StoredImageInfo image = 1;
+}
+
+message ListImagesRequest {}
+
+message ListImagesResponse {
+  repeated StoredImageInfo images = 1;
+}
+
+message RemoveImageRequest {
+  string image = 1;
+}
+
+message RemoveImageResponse {}
+
+message ResourceLimits {
+  optional string cpu = 1;
+  optional string memory = 2;
+  optional uint64 pids_max = 3;
+}
+
+message NamespacePolicy {
+  bool pid = 1;
+  bool mount = 2;
+  bool ipc = 3;
+  bool uts = 4;
+  bool network = 5;
+  bool rootless = 6;
+}
+
+message MountSpec {
+  string source = 1;
+  string destination = 2;
+  string fs_type = 3;
+  repeated string options = 4;
+}
+
+message ContainerState {
+  string oci_version = 1;
+  string id = 2;
+  string status = 3;
+  optional uint32 pid = 4;
+  string bundle = 5;
+  map<string, string> annotations = 6;
+  string image = 7;
+  string image_digest = 8;
+  string created_at = 9;
+  optional int32 exit_code = 10;
+  optional string cgroup_path = 11;
+  optional string overlay_merged = 12;
+}
+
+message RunContainerRequest {
+  string id = 1;
+  string image = 2;
+  repeated string command = 3;
+  bool has_command = 4;
+  repeated string args = 5;
+  bool has_args = 6;
+  repeated string env = 7;
+  optional string cwd = 8;
+  optional string hostname = 9;
+  ResourceLimits resources = 10;
+  NamespacePolicy namespaces = 11;
+  repeated MountSpec mounts = 12;
+  bool readonly_rootfs = 13;
+  map<string, string> annotations = 14;
+  bool insecure_http = 15;
+}
+
+message RunContainerResponse {
+  ContainerState state = 1;
+}
+
+message StopContainerRequest {
+  string id = 1;
+  uint64 timeout_secs = 2;
+}
+
+message StopContainerResponse {
+  ContainerState state = 1;
+}
+
+message DeleteContainerRequest {
+  string id = 1;
+  bool force = 2;
+}
+
+message DeleteContainerResponse {}
+
+message ListContainersRequest {
+  bool include_stopped = 1;
+}
+
+message ListContainersResponse {
+  repeated ContainerState containers = 1;
+}
+
+message InspectContainerRequest {
+  string id = 1;
+}
+
+message InspectContainerResponse {
+  ContainerState state = 1;
+}
+
+message ContainerLogsRequest {
+  string id = 1;
+}
+
+message ContainerLogsResponse {
+  string logs = 1;
+}
+
+message ContainerStatsRequest {
+  string id = 1;
+}
+
+message ContainerStatsResponse {
+  uint64 cpu_usage_usec = 1;
+  uint64 cpu_user_usec = 2;
+  uint64 cpu_system_usec = 3;
+  uint64 nr_periods = 4;
+  uint64 nr_throttled = 5;
+  uint64 throttled_usec = 6;
+  uint64 memory_current_bytes = 7;
+  uint64 oom_events = 8;
+  uint64 oom_kill_events = 9;
+  uint64 pids_current = 10;
+}
+
+message SimulateCrashRequest {
+  string id = 1;
+  int32 exit_code = 2;
+}
+
+message SimulateCrashResponse {
+  ContainerState state = 1;
+}

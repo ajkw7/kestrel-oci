@@ -1,3 +1,29 @@
-/target
-*.log
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Go (operator/)
+operator/bin/
+*.exe
+*.test
+*.out
+coverage.out
+
+# Runtime state & logs
 .kestrel-state/
+*.log
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local environment
+.env
+.env.local

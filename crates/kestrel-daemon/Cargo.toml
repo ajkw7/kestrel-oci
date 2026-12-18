@@ -1,31 +1,37 @@
 [package]
-name = "kestrel-operator"
+name = "kestrel-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "kestreld"
+path = "src/main.rs"
+
 [features]
 default = ["tls"]
-tls = ["reqwest/rustls-tls", "kestrel-oci/tls"]
+tls = ["kestrel-oci/tls"]
 
 [dependencies]
-axum.workspace = true
-bytes.workspace = true
 chrono.workspace = true
-futures-util.workspace = true
-hex.workspace = true
+clap.workspace = true
 kestrel-cgroups.workspace = true
 kestrel-oci.workspace = true
 kestrel-runtime.workspace = true
-reqwest.workspace = true
+prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+tonic.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[build-dependencies]
+tonic-build.workspace = true
+protoc-bin-vendored.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

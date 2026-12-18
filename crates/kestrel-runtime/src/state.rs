@@ -16,6 +16,10 @@ pub enum ContainerStatus {
     Stopped,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Persisted OCI Runtime State (`state.json`) plus Kestrel metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +41,14 @@ pub struct OciState {
     pub cgroup_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_merged: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub external_rootfs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
 }
 
 impl OciState {
@@ -61,7 +73,41 @@ impl OciState {
             exit_code: None,
             cgroup_path: None,
             overlay_merged: None,
+            external_rootfs: false,
+            sandbox_id: None,
+            started_at: None,
+            finished_at: None,
         }
+    }
+
+    /// Emit strict OCI Runtime State JSON expected by `runc state` / `containerd`.
+    pub fn to_oci_state_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "ociVersion".to_string(),
+            serde_json::Value::String(self.oci_version.clone()),
+        );
+        map.insert("id".to_string(), serde_json::Value::String(self.id.clone()));
+        let status_str = match self.status {
+            ContainerStatus::Creating => "creating",
+            ContainerStatus::Created => "created",
+            ContainerStatus::Running => "running",
+            ContainerStatus::Stopped => "stopped",
+        };
+        map.insert(
+            "status".to_string(),
+            serde_json::Value::String(status_str.to_string()),
+        );
+        if let Some(pid) = self.pid {
+            map.insert("pid".to_string(), serde_json::Value::from(pid));
+        }
+        map.insert(
+            "bundle".to_string(),
+            serde_json::Value::String(self.bundle.display().to_string()),
+        );
+        let ann = serde_json::to_value(&self.annotations).unwrap_or_else(|_| serde_json::json!({}));
+        map.insert("annotations".to_string(), ann);
+        serde_json::Value::Object(map)
     }
 }
 
@@ -114,6 +160,10 @@ impl StateStore {
 
     pub fn stderr_log_path(&self, id: &str) -> Result<PathBuf, RuntimeError> {
         Ok(self.container_dir(id)?.join("stderr.log"))
+    }
+
+    pub fn start_socket_path(&self, id: &str) -> Result<PathBuf, RuntimeError> {
+        Ok(self.container_dir(id)?.join("start.sock"))
     }
 
     pub fn save(&self, state: &OciState) -> Result<(), RuntimeError> {
