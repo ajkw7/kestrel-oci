@@ -27,7 +27,10 @@ fn formats_and_escapes_mount_options() -> Result<(), OverlayError> {
     assert_eq!(escape_mount_path(Path::new("/a:b,c")), "/a\\:b\\,c");
 
     let empty = OverlayLayout::new(PathBuf::from("/tmp/c"), Vec::new());
-    assert!(matches!(empty.build_mount_options(), Err(OverlayError::EmptyLowerDirs)));
+    assert!(matches!(
+        empty.build_mount_options(),
+        Err(OverlayError::EmptyLowerDirs)
+    ));
     Ok(())
 }
 
@@ -55,10 +58,16 @@ fn simulated_overlay_handles_overrides_and_whiteouts() -> Result<(), Box<dyn std
     // Topmost layer first.
     let layout = manager.prepare_and_mount(mount_base.clone(), vec![top_layer, base_layer])?;
 
-    assert_eq!(fs::read_to_string(layout.merged_dir.join("etc/version"))?, "2.0");
+    assert_eq!(
+        fs::read_to_string(layout.merged_dir.join("etc/version"))?,
+        "2.0"
+    );
     assert!(!layout.merged_dir.join("etc/remove_me").exists());
     assert!(!layout.merged_dir.join("opt/app/old.txt").exists());
-    assert_eq!(fs::read_to_string(layout.merged_dir.join("opt/app/new.txt"))?, "new");
+    assert_eq!(
+        fs::read_to_string(layout.merged_dir.join("opt/app/new.txt"))?,
+        "new"
+    );
 
     // Populate upperdir diff entries and inspect.
     fs::create_dir_all(layout.upper_dir.join("var/log"))?;
@@ -67,11 +76,41 @@ fn simulated_overlay_handles_overrides_and_whiteouts() -> Result<(), Box<dyn std
     fs::write(layout.upper_dir.join("var/log/.wh..wh..opq"), "")?;
 
     let diff = inspect_upper_diff(&layout.upper_dir)?;
-    assert!(diff.iter().any(|e| e.kind == UpperDiffKind::AddedOrModified && e.path == Path::new("var/log/app.log")));
-    assert!(diff.iter().any(|e| e.kind == UpperDiffKind::Deleted && e.path == Path::new("var/stale")));
-    assert!(diff.iter().any(|e| e.kind == UpperDiffKind::OpaqueDir && e.path == Path::new("var/log")));
+    assert!(diff.iter().any(
+        |e| e.kind == UpperDiffKind::AddedOrModified && e.path == Path::new("var/log/app.log")
+    ));
+    assert!(diff
+        .iter()
+        .any(|e| e.kind == UpperDiffKind::Deleted && e.path == Path::new("var/stale")));
+    assert!(diff
+        .iter()
+        .any(|e| e.kind == UpperDiffKind::OpaqueDir && e.path == Path::new("var/log")));
 
     manager.unmount_and_cleanup(&layout)?;
     assert!(!mount_base.exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn simulated_overlay_honors_kernel_whiteouts() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let base = tmp.path().join("base");
+    let top = tmp.path().join("top");
+    fs::create_dir(&base)?;
+    fs::create_dir(&top)?;
+    fs::write(base.join("gone"), "x")?;
+    fs::write(base.join("kept"), "x")?;
+    // Kernels since 5.8 let unprivileged users create the 0:0 whiteout device.
+    let made = std::process::Command::new("mknod")
+        .arg(top.join("gone"))
+        .args(["c", "0", "0"])
+        .status()?;
+    assert!(made.success(), "mknod failed");
+
+    let layout = OverlayManager::new(SimulatedOverlayBackend)
+        .prepare_and_mount(tmp.path().join("ovl"), vec![top, base])?;
+    assert!(!layout.merged_dir.join("gone").exists());
+    assert!(layout.merged_dir.join("kept").exists());
     Ok(())
 }

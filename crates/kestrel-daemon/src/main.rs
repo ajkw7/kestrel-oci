@@ -1,12 +1,14 @@
 use clap::Parser;
 use kestrel_daemon::{
-    start_server_with_cri, KestrelCriService, KestrelRuntimeService, ListenEndpoint, RuntimeBackend,
+    start_server_with_cri, CniConfig, KestrelCriService, KestrelRuntimeService, ListenEndpoint,
+    RuntimeBackend,
 };
 use kestrel_oci::ImageStore;
 use kestrel_runtime::SimulatedContainerRuntime;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
@@ -36,6 +38,32 @@ struct Cli {
     /// Allow insecure HTTP registry pulls for CRI ImageService/CreateContainer.
     #[arg(long)]
     cri_insecure_http: bool,
+
+    /// Let setuid programs and file capabilities work in the containers of pods, except those with
+    /// `allowPrivilegeEscalation: false`. Without this, they work in none.
+    #[arg(long)]
+    allow_privilege_escalation: bool,
+
+    /// Directory with the CNI network configuration for pods. The first valid file, by name, counts.
+    #[arg(long, default_value = "/etc/cni/net.d", conflicts_with = "simulate")]
+    cni_conf_dir: PathBuf,
+
+    /// Directories with CNI plugins, separated by commas.
+    #[arg(
+        long,
+        default_value = "/opt/cni/bin",
+        value_delimiter = ',',
+        conflicts_with = "simulate"
+    )]
+    cni_bin_dir: Vec<PathBuf>,
+
+    /// Seconds that one run of a CNI plugin may take.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=3600), conflicts_with = "simulate")]
+    cni_timeout: u64,
+
+    /// Directory in which the network namespaces of pods are pinned.
+    #[arg(long, default_value = "/run/netns", conflicts_with = "simulate")]
+    netns_dir: PathBuf,
 }
 
 fn default_listen(simulate: bool) -> &'static str {
@@ -61,8 +89,13 @@ fn open_backend(
     Ok(RuntimeBackend::Simulated(Arc::new(rt)))
 }
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    kestrel_runtime::run_helper_if_asked();
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
@@ -80,12 +113,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cri_svc = if cli.disable_cri {
         None
     } else {
-        Some(KestrelCriService::new(
+        let mut cri = KestrelCriService::new(
             image_store,
             backend,
             cli.state_dir.join("cri"),
             cli.cri_insecure_http,
-        ))
+        )
+        .with_new_privileges(cli.allow_privilege_escalation);
+        if !cli.simulate {
+            cri = cri.with_cni(CniConfig {
+                conf_dir: cli.cni_conf_dir,
+                bin_dirs: cli.cni_bin_dir,
+                netns_dir: cli.netns_dir,
+                timeout: Duration::from_secs(cli.cni_timeout),
+            });
+        }
+        cri.clean_up_unfinished();
+        cri.check_pod_networks();
+        Some(cri)
     };
 
     let (tx, rx) = watch::channel(false);

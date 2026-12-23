@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/ajkw7/kestrel-oci/operator/api/v1alpha1"
@@ -18,10 +19,13 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -145,6 +149,21 @@ func buildRestConfig(opts ManagerOptions) (*rest.Config, error) {
 	return ctrl.GetConfig()
 }
 
+// ignoreStatusUpdates drops the events that the operator causes by writing a status. Periodic resyncs
+// must pass, as only they reveal stopped containers: they repeat the same resource version.
+func ignoreStatusUpdates() predicate.Predicate {
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		if e.ObjectOld == nil || e.ObjectNew == nil {
+			return false
+		}
+		return e.ObjectOld.GetResourceVersion() == e.ObjectNew.GetResourceVersion() ||
+			e.ObjectOld.GetUID() != e.ObjectNew.GetUID() ||
+			e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+			!e.ObjectOld.GetDeletionTimestamp().Equal(e.ObjectNew.GetDeletionTimestamp()) ||
+			!slices.Equal(e.ObjectOld.GetFinalizers(), e.ObjectNew.GetFinalizers())
+	}}
+}
+
 func RunManager(ctx context.Context, opts ManagerOptions, rt runtimeclient.Client, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
@@ -208,7 +227,7 @@ func RunManager(ctx context.Context, opts ManagerOptions, rt runtimeclient.Clien
 	adapter := NewReconcilerAdapter(rec)
 
 	if err := ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.MicroWorkload{}).
+		For(&v1alpha1.MicroWorkload{}, builder.WithPredicates(ignoreStatusUpdates())).
 		Complete(adapter); err != nil {
 		return fmt.Errorf("register MicroWorkload controller: %w", err)
 	}

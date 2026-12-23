@@ -1,11 +1,18 @@
 use thiserror::Error;
 
+pub mod devices;
 pub mod manager;
 pub mod quantity;
 pub mod stats;
 
-pub use manager::{CgroupManager, IoDeviceLimit, ResourceLimits};
-pub use quantity::{cpu_millis_to_quota, parse_cpu_millis, parse_memory_bytes, DEFAULT_CPU_PERIOD_US};
+pub use devices::{
+    default_device_rules, device_program, rules_for_host_device, DeviceAccess, DeviceKind,
+    DeviceRule, Instruction,
+};
+pub use manager::{swap_max_from_total, CgroupManager, IoDeviceLimit, ResourceLimits};
+pub use quantity::{
+    cpu_millis_to_quota, parse_cpu_millis, parse_memory_bytes, DEFAULT_CPU_PERIOD_US,
+};
 pub use stats::CgroupStats;
 
 #[derive(Debug, Error)]
@@ -27,6 +34,9 @@ pub enum CgroupError {
 
     #[error("invalid cpu period {0}: must be > 0")]
     InvalidCpuPeriod(u64),
+
+    #[error("invalid resource setting '{0}': {1}")]
+    InvalidSetting(String, String),
 
     #[error("integer overflow while parsing quantity '{0}'")]
     Overflow(String),

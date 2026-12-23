@@ -141,10 +141,7 @@ fn collect_diff_recursive(
         })?;
 
         if is_char_zero_zero(&meta) {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_path_buf();
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
             out.push(UpperDiffEntry {
                 path: rel,
                 kind: UpperDiffKind::Deleted,
@@ -166,12 +163,12 @@ fn collect_diff_recursive(
 }
 
 #[cfg(target_os = "linux")]
-fn is_char_zero_zero(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_char_zero_zero(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     meta.file_type().is_char_device() && meta.rdev() == 0
 }
 
 #[cfg(not(target_os = "linux"))]
-fn is_char_zero_zero(_meta: &fs::Metadata) -> bool {
+pub(crate) fn is_char_zero_zero(_meta: &fs::Metadata) -> bool {
     false
 }

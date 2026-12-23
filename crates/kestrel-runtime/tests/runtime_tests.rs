@@ -1,9 +1,9 @@
-use kestrel_cgroups::ResourceLimits;
+use kestrel_cgroups::{DeviceAccess, DeviceKind, DeviceRule, ResourceLimits};
 use kestrel_oci::{ContainerConfig, Platform, StoredImageMetadata};
 use kestrel_runtime::{
     oci_cpu_shares_to_weight, parse_signal, ContainerCreateConfig, ContainerRuntime,
-    ContainerStatus, CreateFromBundleOpts, ExecSpec, NamespaceType, OciSpec,
-    SimulatedContainerRuntime,
+    ContainerStatus, ContainerStdio, CreateFromBundleOpts, ExecSpec, NamespaceType, OciSpec,
+    Rlimit, RuntimeError, SecurityConfig, SimulatedContainerRuntime,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,14 +45,20 @@ fn builds_oci_spec_with_rootless_mappings() -> Result<(), Box<dyn std::error::Er
         cwd: None,
         hostname: Some("web-host".to_string()),
         resources: ResourceLimits::from_k8s_spec(Some("500m"), Some("128Mi"), Some(32))?,
+        device_rules: Vec::new(),
         namespaces: ContainerCreateConfig::default_namespaces(),
+        pid_namespace_of: None,
+        network_namespace: None,
+        ipc_namespace: None,
         mounts: Vec::new(),
         readonly_rootfs: true,
         rootless: true,
         annotations: BTreeMap::new(),
+        security: SecurityConfig::default(),
+        stdio: ContainerStdio::default(),
     };
 
-    let spec = OciSpec::from_image_and_config(&cfg, PathBuf::from("/tmp/merged"));
+    let spec = OciSpec::from_image_and_config(&cfg, PathBuf::from("/tmp/merged"))?;
     assert_eq!(spec.oci_version, "1.0.2");
     assert_eq!(spec.hostname, "web-host");
     assert_eq!(spec.process.args, vec!["/bin/app", "--port=9090"]);
@@ -90,19 +96,31 @@ fn simulated_runtime_full_lifecycle() -> Result<(), Box<dyn std::error::Error>> 
         cwd: None,
         hostname: Some("api-0".to_string()),
         resources: ResourceLimits::from_k8s_spec(Some("250m"), Some("64Mi"), Some(16))?,
+        device_rules: Vec::new(),
         namespaces: ContainerCreateConfig::default_namespaces(),
+        pid_namespace_of: None,
+        network_namespace: None,
+        ipc_namespace: None,
         mounts: Vec::new(),
         readonly_rootfs: false,
         rootless: false,
         annotations,
+        security: SecurityConfig::default(),
+        stdio: ContainerStdio::default(),
     })?;
 
     assert_eq!(state.status, ContainerStatus::Running);
     assert!(state.pid.is_some());
 
     // OverlayFS merged rootfs contains image layer file.
-    let merged = state.overlay_merged.as_ref().ok_or("missing overlay_merged")?;
-    assert_eq!(fs::read_to_string(merged.join("app/hello.txt"))?, "hello-kestrel");
+    let merged = state
+        .overlay_merged
+        .as_ref()
+        .ok_or("missing overlay_merged")?;
+    assert_eq!(
+        fs::read_to_string(merged.join("app/hello.txt"))?,
+        "hello-kestrel"
+    );
 
     // Cgroups v2 limit files were created.
     let cg = state.cgroup_path.as_ref().ok_or("missing cgroup_path")?;
@@ -133,6 +151,33 @@ fn simulated_runtime_full_lifecycle() -> Result<(), Box<dyn std::error::Error>> 
     assert!(!cg.exists());
     assert!(!merged.exists());
     assert!(rt.list_containers(true)?.is_empty());
+    Ok(())
+}
+
+/// Container managers leave the field out where nobody asked, and also for `false`.
+#[test]
+fn only_an_explicit_no_turns_no_new_privileges_off() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    for (setting, expected) in [
+        ("", true),
+        (r#", "noNewPrivileges": null"#, true),
+        (r#", "noNewPrivileges": true"#, true),
+        (r#", "noNewPrivileges": false"#, false),
+    ] {
+        let process = format!(r#"{{ "args": ["true"]{setting} }}"#);
+        let raw = format!(r#"{{ "process": {process}, "root": {{ "path": "rootfs" }} }}"#);
+        let spec = OciSpec::from_oci_json(&raw)?;
+        assert_eq!(spec.process.no_new_privileges, expected, "{setting}");
+        // What Kestrel writes itself says the same.
+        let again = OciSpec::from_oci_json(&serde_json::to_string(&spec)?)?;
+        assert_eq!(again.process.no_new_privileges, expected, "{setting}");
+
+        // A command cannot turn it off, only on.
+        let file = tmp.path().join("process.json");
+        fs::write(&file, &process)?;
+        let exec = kestrel_runtime::load_process_json(&file)?;
+        assert_eq!(exec.no_new_privileges, setting.ends_with("true"));
+    }
     Ok(())
 }
 
@@ -204,7 +249,8 @@ fn parses_containerd_style_oci_config_json() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
-fn split_bundle_create_start_exec_kill_delete_preserves_rootfs() -> Result<(), Box<dyn std::error::Error>> {
+fn split_bundle_create_start_exec_kill_delete_preserves_rootfs(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let bundle = tmp.path().join("bundle");
     let rootfs = bundle.join("rootfs");
@@ -245,7 +291,10 @@ fn split_bundle_create_start_exec_kill_delete_preserves_rootfs() -> Result<(), B
     assert_eq!(created.status, ContainerStatus::Created);
     assert!(created.external_rootfs);
     let pid_text = fs::read_to_string(&pid_file)?;
-    assert_eq!(pid_text.trim().parse::<u32>()?, created.pid.ok_or("missing pid")?);
+    assert_eq!(
+        pid_text.trim().parse::<u32>()?,
+        created.pid.ok_or("missing pid")?
+    );
 
     let oci_state = created.to_oci_state_json();
     assert_eq!(oci_state["status"], "created");
@@ -294,5 +343,441 @@ fn parses_posix_signals() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(parse_signal("HUP")?, 1);
     assert!(parse_signal("BOGUS").is_err());
     assert!(parse_signal("99").is_err());
+    Ok(())
+}
+
+#[test]
+fn security_settings_reach_the_oci_spec() -> Result<(), Box<dyn std::error::Error>> {
+    let rootfs = TempDir::new()?;
+    fs::create_dir(rootfs.path().join("etc"))?;
+    fs::write(
+        rootfs.path().join("etc/passwd"),
+        "app:x:101:102::/:/bin/sh\n",
+    )?;
+    fs::write(rootfs.path().join("etc/group"), "logs:x:7:app\n")?;
+    let build = |rootless: bool, image_user: &str, security: SecurityConfig| {
+        let mut image = sample_image(PathBuf::from("/layers/l1"));
+        image.config.user = Some(image_user.to_string());
+        OciSpec::from_image_and_config(
+            &ContainerCreateConfig {
+                id: "c".to_string(),
+                image,
+                command: None,
+                args: None,
+                env: Vec::new(),
+                cwd: None,
+                hostname: None,
+                resources: ResourceLimits::default(),
+                device_rules: Vec::new(),
+                namespaces: ContainerCreateConfig::default_namespaces(),
+                pid_namespace_of: None,
+                network_namespace: None,
+                ipc_namespace: None,
+                mounts: Vec::new(),
+                readonly_rootfs: false,
+                rootless,
+                annotations: BTreeMap::new(),
+                security,
+                stdio: ContainerStdio::default(),
+            },
+            rootfs.path().to_path_buf(),
+        )
+    };
+    let strings =
+        |items: &[&str]| -> Vec<String> { items.iter().copied().map(String::from).collect() };
+
+    // Defaults: root, seven capabilities, the usual paths hidden.
+    let spec = build(false, "", SecurityConfig::default())?;
+    assert_eq!((spec.process.uid, spec.process.gid), (0, 0));
+    assert_eq!(spec.process.capabilities.bounding.len(), 7);
+    assert!(spec.linux.masked_paths.contains(&"/proc/kcore".to_string()));
+    assert!(spec.linux.readonly_paths.contains(&"/proc/sys".to_string()));
+
+    let spec = build(false, "app", SecurityConfig::default())?;
+    assert_eq!((spec.process.uid, spec.process.gid), (101, 102));
+    assert_eq!(spec.process.additional_gids, [7]);
+
+    let nofile = Rlimit {
+        kind: "RLIMIT_NOFILE".to_string(),
+        soft: 64,
+        hard: 128,
+    };
+    let spec = build(
+        false,
+        "app",
+        SecurityConfig {
+            user: Some("1000:1001".to_string()),
+            supplemental_groups: vec![2000],
+            cap_add: strings(&["NET_RAW", "CAP_KILL"]),
+            cap_drop: strings(&["ALL", "KILL"]),
+            masked_paths: strings(&["/proc/secret"]),
+            rlimits: vec![nofile.clone()],
+            ..SecurityConfig::default()
+        },
+    )?;
+    assert_eq!((spec.process.uid, spec.process.gid), (1000, 1001));
+    assert_eq!(spec.process.additional_gids, [2000]);
+    assert_eq!(spec.process.capabilities.bounding, ["CAP_NET_RAW"]);
+    assert_eq!(spec.linux.masked_paths, ["/proc/secret"]);
+    assert_eq!(spec.process.rlimits, std::slice::from_ref(&nofile));
+    // exec reads the settings back from config.json.
+    let reloaded = OciSpec::from_oci_json(&serde_json::to_string(&spec)?)?;
+    assert_eq!(reloaded, spec);
+
+    let invalid = |rootless, security| {
+        matches!(
+            build(rootless, "", security),
+            Err(RuntimeError::InvalidConfig(_))
+        )
+    };
+    assert!(invalid(
+        false,
+        SecurityConfig {
+            cap_add: strings(&["TYPO"]),
+            ..Default::default()
+        }
+    ));
+    assert!(invalid(
+        false,
+        SecurityConfig {
+            user: Some("ghost".to_string()),
+            ..Default::default()
+        }
+    ));
+    let unknown = Rlimit {
+        kind: "RLIMIT_TYPO".to_string(),
+        ..nofile
+    };
+    assert!(invalid(
+        false,
+        SecurityConfig {
+            rlimits: vec![unknown],
+            ..Default::default()
+        }
+    ));
+    assert!(invalid(
+        true,
+        SecurityConfig {
+            user: Some("1000".to_string()),
+            ..Default::default()
+        }
+    ));
+    assert_eq!(
+        build(true, "app", SecurityConfig::default())?.process.uid,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn names_bundle_settings_it_does_not_implement() -> Result<(), Box<dyn std::error::Error>> {
+    let raw = r#"{
+        "process": {
+            "args": ["/bin/true"], "apparmorProfile": "", "selinuxLabel": "x",
+            "rlimits": [{ "type": "RLIMIT_NOFILE", "soft": 1024, "hard": 1024 }]
+        },
+        "root": { "path": "rootfs" },
+        "linux": { "seccomp": { "defaultAction": "SCMP_ACT_ERRNO" } }
+    }"#;
+    let spec = OciSpec::from_oci_json(raw)?;
+    assert_eq!(
+        spec.ignored_settings,
+        ["linux.seccomp", "process.selinuxLabel"]
+    );
+    assert_eq!(spec.process.rlimits.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn reads_the_device_rules_of_a_bundle() -> Result<(), Box<dyn std::error::Error>> {
+    let load = |devices: &str| {
+        OciSpec::from_oci_json(&format!(
+            r#"{{ "process": {{ "args": ["/bin/true"] }}, "root": {{ "path": "rootfs" }},
+                 "linux": {{ "resources": {{ "devices": {devices} }} }} }}"#
+        ))
+    };
+    // The first is what containerd starts with.
+    let spec = load(
+        r#"[{ "allow": false, "access": "rwm" },
+            { "allow": true, "type": "c", "major": 10, "minor": 229, "access": "rw" },
+            { "allow": true, "type": "b", "major": 8, "minor": -1 }]"#,
+    )?;
+    let read_write = DeviceAccess {
+        read: true,
+        write: true,
+        mknod: false,
+    };
+    let rule = |allow, kind, major, minor, access| DeviceRule {
+        allow,
+        kind,
+        major,
+        minor,
+        access,
+    };
+    assert_eq!(
+        spec.linux.device_rules,
+        [
+            rule(false, None, None, None, DeviceAccess::ALL),
+            rule(
+                true,
+                Some(DeviceKind::Char),
+                Some(10),
+                Some(229),
+                read_write
+            ),
+            rule(
+                true,
+                Some(DeviceKind::Block),
+                Some(8),
+                None,
+                DeviceAccess::ALL
+            ),
+        ]
+    );
+    assert_eq!(
+        OciSpec::from_oci_json(&serde_json::to_string(&spec)?)?,
+        spec
+    );
+
+    assert!(load("null")?.linux.device_rules.is_empty());
+    for invalid in [r#""type": "x""#, r#""major": -2"#, r#""access": "rx""#] {
+        assert!(
+            load(&format!(r#"[{{ "allow": true, {invalid} }}]"#)).is_err(),
+            "{invalid}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_bundle_settings_someone_asked_for() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let rt = SimulatedContainerRuntime::open(tmp.path().join("state"))?;
+    let create = |id: &str, profile: &str, sysctl: &str| -> Result<_, Box<dyn std::error::Error>> {
+        let bundle = tmp.path().join(id);
+        fs::create_dir(&bundle)?;
+        let config = format!(
+            r#"{{ "process": {{ "args": ["/bin/true"], "apparmorProfile": "{profile}" }},
+                 "root": {{ "path": "rootfs" }}, "linux": {{ "sysctl": {{ {sysctl} }} }} }}"#
+        );
+        fs::write(bundle.join("config.json"), config)?;
+        Ok(rt.create_from_bundle(CreateFromBundleOpts {
+            id: id.to_string(),
+            bundle,
+            pid_file: None,
+            console_socket: None,
+            systemd_cgroup: false,
+            inherit_stdio: false,
+            no_pivot: false,
+        }))
+    };
+    // What containerd puts on containers by itself must not keep them from running.
+    let port = "net.ipv4.ip_unprivileged_port_start";
+    create(
+        "defaults",
+        "cri-containerd.apparmor.d",
+        &format!(r#""{port}": "0""#),
+    )??;
+    create("unconfined", "unconfined", "")??;
+
+    for (id, profile, sysctl, named) in [
+        (
+            "profile",
+            "my-profile",
+            String::new(),
+            "process.apparmorProfile",
+        ),
+        (
+            "sysctl",
+            "",
+            r#""kernel.shm_rmid_forced": "1""#.to_string(),
+            "linux.sysctl.kernel.shm_rmid_forced",
+        ),
+        ("port", "", format!(r#""{port}": "80""#), port),
+    ] {
+        let err = create(id, profile, &sysctl)?
+            .err()
+            .ok_or(format!("{id} was accepted"))?;
+        assert!(matches!(err, RuntimeError::InvalidConfig(_)), "{err}");
+        assert!(err.to_string().contains(named), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn layers_are_in_use_until_the_container_is_deleted() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let layer = tmp.path().join("layer");
+    fs::create_dir(&layer)?;
+    let root = tmp.path().join("runtime");
+    let rt = SimulatedContainerRuntime::open(&root)?;
+    let cfg = ContainerCreateConfig {
+        id: "web-01".to_string(),
+        image: sample_image(layer.clone()),
+        command: None,
+        args: None,
+        env: Vec::new(),
+        cwd: None,
+        hostname: None,
+        resources: ResourceLimits::default(),
+        device_rules: Vec::new(),
+        namespaces: ContainerCreateConfig::default_namespaces(),
+        pid_namespace_of: None,
+        network_namespace: None,
+        ipc_namespace: None,
+        mounts: Vec::new(),
+        readonly_rootfs: false,
+        rootless: false,
+        annotations: BTreeMap::new(),
+        security: SecurityConfig::default(),
+        stdio: ContainerStdio::default(),
+    };
+    assert!(rt.state_store().lower_dirs_in_use()?.is_empty());
+    rt.run_container(cfg)?;
+    rt.stop_container("web-01", 0)?;
+    let restarted = SimulatedContainerRuntime::open(&root)?;
+    assert_eq!(restarted.state_store().lower_dirs_in_use()?, [layer]);
+
+    // Containers from earlier versions have no record. Theirs are unknown rather than unused.
+    let record = root.join("containers/web-01/lower_dirs.json");
+    fs::remove_file(&record)?;
+    assert!(restarted.state_store().lower_dirs_in_use().is_err());
+    fs::write(&record, "[")?;
+    assert!(restarted.state_store().lower_dirs_in_use().is_err());
+
+    restarted.delete_container("web-01", true)?;
+    assert!(restarted.state_store().lower_dirs_in_use()?.is_empty());
+    Ok(())
+}
+
+/// Nobody could delete a container that was never recorded, and its layers would stay in use.
+#[test]
+fn a_failed_creation_leaves_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let layer = tmp.path().join("layer");
+    fs::create_dir(&layer)?;
+    let rt = SimulatedContainerRuntime::open(tmp.path().join("runtime"))?;
+    let cfg = |id: &str, resources, layers| ContainerCreateConfig {
+        id: id.to_string(),
+        image: StoredImageMetadata {
+            lower_dirs: layers,
+            ..sample_image(layer.clone())
+        },
+        command: None,
+        args: None,
+        env: Vec::new(),
+        cwd: None,
+        hostname: None,
+        resources,
+        device_rules: Vec::new(),
+        namespaces: ContainerCreateConfig::default_namespaces(),
+        pid_namespace_of: None,
+        network_namespace: None,
+        ipc_namespace: None,
+        mounts: Vec::new(),
+        readonly_rootfs: false,
+        rootless: false,
+        annotations: BTreeMap::new(),
+        security: SecurityConfig::default(),
+        stdio: ContainerStdio::default(),
+    };
+    let invalid = || ResourceLimits {
+        cpu_weight: Some(0),
+        ..ResourceLimits::default()
+    };
+    let failed = rt.create_container(cfg("cgroup", invalid(), vec![layer.clone()]));
+    assert!(matches!(failed, Err(RuntimeError::Cgroup(_))), "{failed:?}");
+    let failed = rt.run_container(cfg("overlay", ResourceLimits::default(), Vec::new()));
+    assert!(
+        matches!(failed, Err(RuntimeError::Overlay(_))),
+        "{failed:?}"
+    );
+    assert!(rt.state_store().lower_dirs_in_use()?.is_empty());
+    assert_eq!(
+        fs::read_dir(tmp.path().join("runtime/containers"))?.count(),
+        0
+    );
+
+    // One that exists is not affected by another attempt at its name.
+    rt.run_container(cfg(
+        "cgroup",
+        ResourceLimits::default(),
+        vec![layer.clone()],
+    ))?;
+    let failed = rt.create_container(cfg("cgroup", invalid(), vec![layer.clone()]));
+    assert!(
+        matches!(failed, Err(RuntimeError::AlreadyExists(_))),
+        "{failed:?}"
+    );
+    assert_eq!(
+        rt.inspect_container("cgroup")?.status,
+        ContainerStatus::Running
+    );
+    assert_eq!(rt.state_store().lower_dirs_in_use()?, [layer]);
+    Ok(())
+}
+
+/// A failed attempt cleans up after itself, and must not take the files of another one at the same
+/// name that succeeds.
+#[test]
+fn simultaneous_creations_do_not_harm_each_other() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let layer = tmp.path().join("layer");
+    fs::create_dir(&layer)?;
+    let root = tmp.path().join("runtime");
+    let cfg = |id: &str, valid: bool| ContainerCreateConfig {
+        id: id.to_string(),
+        image: sample_image(layer.clone()),
+        command: None,
+        args: None,
+        env: Vec::new(),
+        cwd: None,
+        hostname: None,
+        resources: ResourceLimits {
+            cpu_weight: (!valid).then_some(0),
+            ..ResourceLimits::default()
+        },
+        device_rules: Vec::new(),
+        namespaces: ContainerCreateConfig::default_namespaces(),
+        pid_namespace_of: None,
+        network_namespace: None,
+        ipc_namespace: None,
+        mounts: Vec::new(),
+        readonly_rootfs: false,
+        rootless: false,
+        annotations: BTreeMap::new(),
+        security: SecurityConfig::default(),
+        stdio: ContainerStdio::default(),
+    };
+    for round in 0..20 {
+        let id = format!("web-{round}");
+        let barrier = std::sync::Barrier::new(6);
+        let created = std::thread::scope(|scope| {
+            let attempts: Vec<_> = (0..6)
+                .map(|n| {
+                    let (id, barrier, cfg, root) = (&id, &barrier, &cfg, &root);
+                    scope.spawn(move || {
+                        // Each has its own runtime, as the daemon and the command line do.
+                        let rt = SimulatedContainerRuntime::open(root);
+                        barrier.wait();
+                        rt.and_then(|rt| rt.create_container(cfg(id, n % 2 == 0)))
+                            .is_ok()
+                    })
+                })
+                .collect();
+            attempts
+                .into_iter()
+                .map(|a| a.join())
+                .filter(|ok| matches!(ok, Ok(true)))
+                .count()
+        });
+        assert_eq!(created, 1, "{id}");
+        let rt = SimulatedContainerRuntime::open(&root)?;
+        assert_eq!(rt.inspect_container(&id)?.status, ContainerStatus::Created);
+        let dir = rt.state_store().container_dir(&id)?;
+        for file in ["config.json", "lower_dirs.json", "overlay"] {
+            assert!(dir.join(file).exists(), "{id}: {file}");
+        }
+    }
     Ok(())
 }

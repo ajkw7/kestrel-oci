@@ -72,3 +72,41 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: operator
         run: go run ./cmd/kestrel-operator demo
+
+  operator-install:
+    name: Operator install (kind)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build kestreld daemon
+        run: cargo build --locked --bin kestreld
+
+      - name: Build operator image
+        run: docker build -t kestrel-operator:0.1.0 operator
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: kestrel-e2e
+
+      - name: Install and run a MicroWorkload
+        run: bash scripts/operator-e2e.sh target/debug/kestreld
+
+  deny:
+    name: Cargo Deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  vet:
+    name: Cargo Vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-vet
+      - run: cargo vet --locked

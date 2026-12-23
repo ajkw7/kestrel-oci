@@ -4,10 +4,10 @@ use sha2::{Digest, Sha256};
 use std::io::Cursor;
 
 use crate::auth::{BearerChallenge, RegistryCredentials};
-use crate::reference::ImageRef;
+use crate::reference::{ImageRef, Reference};
 use crate::spec::{
-    is_gzip_layer, ImageConfigFile, ImageIndex, ImageManifest, Platform, StoredImageMetadata,
-    MANIFEST_ACCEPT_HEADER, MEDIA_TYPE_DOCKER_LIST, MEDIA_TYPE_OCI_INDEX,
+    is_gzip_layer, Descriptor, ImageConfigFile, ImageIndex, ImageManifest, Platform,
+    StoredImageMetadata, MANIFEST_ACCEPT_HEADER, MEDIA_TYPE_DOCKER_LIST, MEDIA_TYPE_OCI_INDEX,
 };
 use crate::store::ImageStore;
 use crate::OciError;
@@ -98,7 +98,9 @@ impl RegistryClient {
             return Ok(resp);
         };
 
-        let token = challenge.exchange_token(&self.http, &self.credentials).await?;
+        let token = challenge
+            .exchange_token(&self.http, &self.credentials)
+            .await?;
         *cached_token = Some(token.clone());
 
         let mut retry = self
@@ -120,59 +122,69 @@ impl RegistryClient {
         image_ref: &ImageRef,
         store: &ImageStore,
     ) -> Result<StoredImageMetadata, OciError> {
+        // Until the reference is saved, nothing shows that the files are needed.
+        let _hold = store.hold().await?;
         let scheme = self.scheme_for(image_ref);
-        let base_url = format!("{scheme}://{}/v2/{}", image_ref.registry, image_ref.repository);
+        let base_url = format!(
+            "{scheme}://{}/v2/{}",
+            image_ref.registry, image_ref.repository
+        );
         let manifest_url = format!("{base_url}/manifests/{}", image_ref.reference.as_str());
 
         let mut bearer_token: Option<String> = None;
 
         // 1. Fetch manifest (or multi-arch index).
-        let (manifest_bytes, manifest_content_type, header_digest) = self
+        let (manifest_bytes, manifest_content_type) = self
             .fetch_manifest_bytes(&manifest_url, &mut bearer_token)
             .await?;
-
-        let (manifest, resolved_digest) = if is_index_media_type(
-            manifest_content_type.as_deref(),
-            &manifest_bytes,
-        ) {
-            let index: ImageIndex = serde_json::from_slice(&manifest_bytes)?;
-            let selected = index
-                .manifests
-                .iter()
-                .find(|d| {
-                    d.platform
-                        .as_ref()
-                        .map(|p| p.matches(&self.platform))
-                        .unwrap_or(false)
-                })
-                .ok_or_else(|| OciError::PlatformNotFound {
-                    os: self.platform.os.clone(),
-                    arch: self.platform.architecture.clone(),
-                })?;
-
-            let platform_url = format!("{base_url}/manifests/{}", selected.digest);
-            let (pbytes, _, _) = self
-                .fetch_manifest_bytes(&platform_url, &mut bearer_token)
-                .await?;
-            let actual_digest = sha256_digest(&pbytes);
-            if actual_digest != selected.digest {
+        let computed_digest = sha256_digest(&manifest_bytes);
+        if let Reference::Digest(pinned) = &image_ref.reference {
+            if *pinned != computed_digest {
                 return Err(OciError::DigestMismatch {
-                    expected: selected.digest.clone(),
-                    actual: actual_digest,
+                    expected: pinned.clone(),
+                    actual: computed_digest,
                 });
             }
-            let m: ImageManifest = serde_json::from_slice(&pbytes)?;
-            (m, selected.digest.clone())
-        } else {
-            let computed = sha256_digest(&manifest_bytes);
-            let digest = header_digest.unwrap_or(computed);
-            let m: ImageManifest = serde_json::from_slice(&manifest_bytes)?;
-            (m, digest)
-        };
+        }
+
+        let (manifest, resolved_digest) =
+            if is_index_media_type(manifest_content_type.as_deref(), &manifest_bytes) {
+                let index: ImageIndex = serde_json::from_slice(&manifest_bytes)?;
+                let selected = index
+                    .manifests
+                    .iter()
+                    .find(|d| {
+                        d.platform
+                            .as_ref()
+                            .map(|p| p.matches(&self.platform))
+                            .unwrap_or(false)
+                    })
+                    .ok_or_else(|| OciError::PlatformNotFound {
+                        os: self.platform.os.clone(),
+                        arch: self.platform.architecture.clone(),
+                    })?;
+
+                let platform_url = format!("{base_url}/manifests/{}", selected.digest);
+                let (pbytes, _) = self
+                    .fetch_manifest_bytes(&platform_url, &mut bearer_token)
+                    .await?;
+                let actual_digest = sha256_digest(&pbytes);
+                if actual_digest != selected.digest {
+                    return Err(OciError::DigestMismatch {
+                        expected: selected.digest.clone(),
+                        actual: actual_digest,
+                    });
+                }
+                let m: ImageManifest = serde_json::from_slice(&pbytes)?;
+                (m, selected.digest.clone())
+            } else {
+                let m: ImageManifest = serde_json::from_slice(&manifest_bytes)?;
+                (m, computed_digest)
+            };
 
         // 2. Fetch config blob (with cache reuse & SHA-256 verification).
         let config_bytes = self
-            .fetch_blob_bytes(&base_url, &manifest.config.digest, store, &mut bearer_token)
+            .fetch_blob_bytes(&base_url, &manifest.config, store, &mut bearer_token)
             .await?;
         let config_file: ImageConfigFile = serde_json::from_slice(&config_bytes)?;
 
@@ -183,10 +195,18 @@ impl RegistryClient {
 
         for layer in &manifest.layers {
             total_size_bytes = total_size_bytes.saturating_add(layer.size);
-            self.ensure_blob(&base_url, &layer.digest, store, &mut bearer_token)
+            self.ensure_blob(&base_url, layer, store, &mut bearer_token)
                 .await?;
             let gzip = is_gzip_layer(&layer.media_type);
-            let layer_dir = store.extract_layer(&layer.digest, gzip)?;
+            let layer_dir = match store.extract_layer(&layer.digest, gzip) {
+                Err(err @ OciError::DigestMismatch { .. }) => {
+                    tracing::warn!("fetching a damaged layer again: {err}");
+                    self.fetch_blob(&base_url, &layer.digest, store, &mut bearer_token)
+                        .await?;
+                    store.extract_layer(&layer.digest, gzip)?
+                }
+                extracted => extracted?,
+            };
             layer_digests.push(layer.digest.clone());
             extracted_layers_bottom_up.push(layer_dir);
         }
@@ -214,7 +234,7 @@ impl RegistryClient {
         &self,
         url: &str,
         bearer_token: &mut Option<String>,
-    ) -> Result<(Vec<u8>, Option<String>, Option<String>), OciError> {
+    ) -> Result<(Vec<u8>, Option<String>), OciError> {
         let resp = self
             .get_with_auth(url, Some(MANIFEST_ACCEPT_HEADER), bearer_token)
             .await?;
@@ -232,39 +252,53 @@ impl RegistryClient {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let digest_header = resp
-            .headers()
-            .get("docker-content-digest")
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
         let body = resp.bytes().await.map_err(|source| OciError::Http {
             url: url.to_string(),
             source,
         })?;
-        Ok((body.to_vec(), content_type, digest_header))
+        Ok((body.to_vec(), content_type))
     }
 
     async fn fetch_blob_bytes(
         &self,
         base_url: &str,
-        digest: &str,
+        blob: &Descriptor,
         store: &ImageStore,
         bearer_token: &mut Option<String>,
     ) -> Result<Vec<u8>, OciError> {
-        self.ensure_blob(base_url, digest, store, bearer_token).await?;
-        store.read_blob_bytes(digest)
+        self.ensure_blob(base_url, blob, store, bearer_token)
+            .await?;
+        let bytes = store.read_blob_bytes(&blob.digest)?;
+        if sha256_digest(&bytes) == blob.digest {
+            return Ok(bytes);
+        }
+        tracing::warn!("fetching the damaged blob {} again", blob.digest);
+        self.fetch_blob(base_url, &blob.digest, store, bearer_token)
+            .await?;
+        store.read_blob_bytes(&blob.digest)
     }
 
     async fn ensure_blob(
+        &self,
+        base_url: &str,
+        blob: &Descriptor,
+        store: &ImageStore,
+        bearer_token: &mut Option<String>,
+    ) -> Result<(), OciError> {
+        if store.has_blob_of_size(&blob.digest, blob.size)? {
+            return Ok(());
+        }
+        self.fetch_blob(base_url, &blob.digest, store, bearer_token)
+            .await
+    }
+
+    async fn fetch_blob(
         &self,
         base_url: &str,
         digest: &str,
         store: &ImageStore,
         bearer_token: &mut Option<String>,
     ) -> Result<(), OciError> {
-        if store.has_blob(digest)? {
-            return Ok(());
-        }
         let url = format!("{base_url}/blobs/{digest}");
         let resp = self.get_with_auth(&url, None, bearer_token).await?;
         let status = resp.status();

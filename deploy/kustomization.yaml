@@ -1,0 +1,12 @@
+# Installs the MicroWorkload CRD and its operator: kubectl apply -k deploy
+# RuntimeClass, containerd and CNI files in this directory belong to the other modes.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: kestrel-system
+resources:
+  - crd-microworkload.yaml
+  - operator-rbac.yaml
+  - operator-deployment.yaml
+images:
+  - name: kestrel-operator
+    newTag: 0.1.0

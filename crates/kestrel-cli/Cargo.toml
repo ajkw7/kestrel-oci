@@ -17,6 +17,7 @@ default = ["tls"]
 tls = ["kestrel-oci/tls"]
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
 kestrel-cgroups.workspace = true
 kestrel-oci.workspace = true

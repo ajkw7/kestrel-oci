@@ -12,7 +12,10 @@ fn parses_cpu_quantities() -> Result<(), CgroupError> {
     assert_eq!(parse_cpu_millis("1")?, 1000);
     assert_eq!(parse_cpu_millis("1.5")?, 1500);
     assert_eq!(parse_cpu_millis("0.25")?, 250);
-    assert_eq!(cpu_millis_to_quota(500, DEFAULT_CPU_PERIOD_US)?, (50_000, 100_000));
+    assert_eq!(
+        cpu_millis_to_quota(500, DEFAULT_CPU_PERIOD_US)?,
+        (50_000, 100_000)
+    );
     assert!(parse_cpu_millis("").is_err());
     assert!(parse_cpu_millis("0m").is_err());
     assert!(parse_cpu_millis("-1").is_err());
@@ -67,7 +70,10 @@ fn full_cgroup_v2_lifecycle_in_tempdir() -> Result<(), Box<dyn std::error::Error
         fs::read_to_string(tmp.path().join("cgroup.subtree_control"))?,
         "+cpu +memory +pids\n"
     );
-    assert_eq!(fs::read_to_string(cgroup_dir.join("cpu.max"))?, "50000 100000\n");
+    assert_eq!(
+        fs::read_to_string(cgroup_dir.join("cpu.max"))?,
+        "50000 100000\n"
+    );
     assert_eq!(fs::read_to_string(cgroup_dir.join("cpu.weight"))?, "200\n");
     assert_eq!(
         fs::read_to_string(cgroup_dir.join("memory.max"))?,
@@ -77,7 +83,10 @@ fn full_cgroup_v2_lifecycle_in_tempdir() -> Result<(), Box<dyn std::error::Error
         fs::read_to_string(cgroup_dir.join("memory.high"))?,
         format!("{}\n", 200 * 1024 * 1024)
     );
-    assert_eq!(fs::read_to_string(cgroup_dir.join("memory.swap.max"))?, "0\n");
+    assert_eq!(
+        fs::read_to_string(cgroup_dir.join("memory.swap.max"))?,
+        "0\n"
+    );
     assert_eq!(fs::read_to_string(cgroup_dir.join("pids.max"))?, "64\n");
     assert_eq!(
         fs::read_to_string(cgroup_dir.join("io.max"))?,
@@ -85,7 +94,10 @@ fn full_cgroup_v2_lifecycle_in_tempdir() -> Result<(), Box<dyn std::error::Error
     );
 
     mgr.add_pid("ctr-1", 4242)?;
-    assert_eq!(fs::read_to_string(cgroup_dir.join("cgroup.procs"))?, "4242\n");
+    assert_eq!(
+        fs::read_to_string(cgroup_dir.join("cgroup.procs"))?,
+        "4242\n"
+    );
 
     mgr.set_frozen("ctr-1", true)?;
     assert_eq!(fs::read_to_string(cgroup_dir.join("cgroup.freeze"))?, "1\n");
@@ -98,7 +110,10 @@ fn full_cgroup_v2_lifecycle_in_tempdir() -> Result<(), Box<dyn std::error::Error
         "usage_usec 12000\nuser_usec 8000\nsystem_usec 4000\nnr_periods 10\nnr_throttled 2\nthrottled_usec 500\n",
     )?;
     fs::write(cgroup_dir.join("memory.current"), "67108864\n")?;
-    fs::write(cgroup_dir.join("memory.events"), "low 0\noom 1\noom_kill 1\n")?;
+    fs::write(
+        cgroup_dir.join("memory.events"),
+        "low 0\noom 1\noom_kill 1\n",
+    )?;
     fs::write(cgroup_dir.join("pids.current"), "7\n")?;
 
     let stats = mgr.read_stats("ctr-1")?;
@@ -156,9 +171,7 @@ fn resolves_oci_cgroupfs_and_systemd_paths() -> Result<(), Box<dyn std::error::E
     // Single-segment systemd slice.
     assert_eq!(
         mgr.resolve_oci_cgroup_path("system.slice:kestrel:abc", true, "fallback")?,
-        tmp.path()
-            .join("system.slice")
-            .join("kestrel-abc.scope")
+        tmp.path().join("system.slice").join("kestrel-abc.scope")
     );
 
     // Reject traversal attempts.

@@ -1,0 +1,76 @@
+# Applied through kustomization.yaml, which sets the namespace and the image.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kestrel-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kestrel-operator
+  labels:
+    app.kubernetes.io/name: kestrel-operator
+spec:
+  # The operator drives the kestreld of the node it runs on, and only that one. A second replica, or
+  # one that moved to another node, would start every workload again there. So there is one replica,
+  # on the one node with the label below, and an update stops the old pod before it starts the new one.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kestrel-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kestrel-operator
+    spec:
+      serviceAccountName: kestrel-operator
+      nodeSelector:
+        kubernetes.io/os: linux
+        kestrel.io/operator: "true"
+      containers:
+        - name: operator
+          image: kestrel-operator
+          args:
+            - run
+            - --namespace=default
+            - --runtime-addr=unix:///run/kestrel/kestreld.sock
+            - --leader-elect
+            - --health-probe-addr=:8081
+          ports:
+            - name: health
+              containerPort: 8081
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            # Only root may connect to kestreld's socket. No capability is needed for that.
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: kestreld
+              mountPath: /run/kestrel
+      volumes:
+        # The directory and not the socket, which kestreld creates anew at every start.
+        - name: kestreld
+          hostPath:
+            path: /run/kestrel
+            type: Directory

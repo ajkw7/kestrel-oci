@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::quantity::{cpu_millis_to_quota, parse_cpu_millis, parse_memory_bytes, DEFAULT_CPU_PERIOD_US};
+use crate::quantity::{
+    cpu_millis_to_quota, parse_cpu_millis, parse_memory_bytes, DEFAULT_CPU_PERIOD_US,
+};
 use crate::stats::CgroupStats;
 use crate::CgroupError;
 
@@ -39,7 +42,8 @@ impl IoDeviceLimit {
     }
 }
 
-/// Resource limits mapped onto cgroup v2 interface files.
+/// Resource limits mapped onto cgroup v2 interface files. `None` leaves a setting as it is, and
+/// `u64::MAX` as a limit removes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceLimits {
     pub cpu_quota_us: Option<u64>,
@@ -47,10 +51,22 @@ pub struct ResourceLimits {
     pub cpu_weight: Option<u16>,
     pub memory_max_bytes: Option<u64>,
     pub memory_high_bytes: Option<u64>,
+    /// Swap alone. OCI and CRI count memory in as well, see `swap_max_from_total`.
     pub memory_swap_max_bytes: Option<u64>,
     pub pids_max: Option<u64>,
     #[serde(default)]
     pub io_limits: Vec<IoDeviceLimit>,
+    /// Lists such as `0-3,7`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpuset_cpus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpuset_mems: Option<String>,
+    /// Bytes by page size, such as `2MB`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hugepage_limits: BTreeMap<String, u64>,
+    /// Values by cgroup v2 file, such as `memory.high`. They take precedence over all others.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unified: BTreeMap<String, String>,
 }
 
 impl Default for ResourceLimits {
@@ -64,6 +80,10 @@ impl Default for ResourceLimits {
             memory_swap_max_bytes: None,
             pids_max: None,
             io_limits: Vec::new(),
+            cpuset_cpus: None,
+            cpuset_mems: None,
+            hugepage_limits: BTreeMap::new(),
+            unified: BTreeMap::new(),
         }
     }
 }
@@ -100,7 +120,62 @@ impl ResourceLimits {
                 return Err(CgroupError::InvalidCpuWeight(weight));
             }
         }
+        let invalid = |name: &str, value: &str| {
+            Err(CgroupError::InvalidSetting(
+                name.to_string(),
+                format!("{value:?}"),
+            ))
+        };
+        for (name, list) in [
+            ("cpuset.cpus", &self.cpuset_cpus),
+            ("cpuset.mems", &self.cpuset_mems),
+        ] {
+            let is_list = |list: &str| {
+                list.chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
+            };
+            match list {
+                Some(list) if list.is_empty() || !is_list(list) => return invalid(name, list),
+                _ => {}
+            }
+        }
+        for size in self.hugepage_limits.keys() {
+            let number = ["KB", "MB", "GB"]
+                .iter()
+                .find_map(|unit| size.strip_suffix(unit));
+            if !number.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+                return invalid("huge page size", size);
+            }
+        }
+        for name in self.unified.keys() {
+            // These are names of files.
+            let is_allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+            let is_file = name
+                .split_once('.')
+                .is_some_and(|(controller, _)| !controller.is_empty());
+            if !is_file || !name.chars().all(is_allowed) {
+                return invalid("unified", name);
+            }
+        }
         Ok(())
+    }
+}
+
+/// The limit for swap alone from one for memory and swap together, as OCI and CRI have it. The rules
+/// are those of runc: -1 stands for no limit and 0 for a value that is not set.
+pub fn swap_max_from_total(total: i64, memory: i64) -> Result<Option<u64>, CgroupError> {
+    let invalid = |reason: &str| {
+        Err(CgroupError::InvalidSetting(
+            format!("memory and swap limit {total}"),
+            reason.to_string(),
+        ))
+    };
+    match (total, memory) {
+        (-1, _) | (0, -1) => Ok(Some(u64::MAX)),
+        (0, _) => Ok(None),
+        (_, 0 | -1) => invalid("it needs a memory limit"),
+        _ if memory < 0 || total < memory => invalid("it is lower than the memory limit"),
+        _ => Ok(Some(total.abs_diff(memory))),
     }
 }
 
@@ -152,6 +227,28 @@ impl CgroupManager {
     pub fn container_path(&self, container_id: &str) -> Result<PathBuf, CgroupError> {
         Self::validate_container_id(container_id)?;
         Ok(self.slice_path().join(container_id))
+    }
+
+    /// The cgroup of a container in the one that kubelet has made for its pod. With kubelet's cgroup
+    /// driver `systemd`, `parent` is or ends in the name of a slice, which says where that is.
+    /// Without a parent, this is `container_path`.
+    pub fn container_path_in(
+        &self,
+        parent: &str,
+        container_id: &str,
+    ) -> Result<PathBuf, CgroupError> {
+        let default = self.container_path(container_id)?;
+        let parent = parent.trim().trim_matches('/');
+        let last = parent.rsplit('/').next().unwrap_or_default();
+        if parent.is_empty() {
+            Ok(default)
+        } else if !last.ends_with(".slice") {
+            self.resolve_oci_cgroup_path(&format!("{parent}/{container_id}"), false, container_id)
+        } else if last.contains(':') {
+            Err(CgroupError::InvalidCgroupPath(parent.to_string()))
+        } else {
+            self.resolve_oci_cgroup_path(&format!("{last}:cri:{container_id}"), true, container_id)
+        }
     }
 
     /// Enable the intersection of `desired` controllers and available controllers in `dir`.
@@ -268,11 +365,14 @@ impl CgroupManager {
     pub fn create_at(&self, dir: &Path, limits: &ResourceLimits) -> Result<PathBuf, CgroupError> {
         limits.validate()?;
         let desired = ["cpu", "memory", "pids", "io"];
+        // Few containers need these. For one that does, setting the limit fails without them.
+        let optional = ["cpuset", "hugetlb"];
 
         if let Ok(rel) = dir.strip_prefix(&self.cgroup_root) {
             let mut cur = self.cgroup_root.clone();
             if cur.join("cgroup.controllers").exists() {
                 let _ = self.enable_subtree_controllers(&cur, &desired)?;
+                let _ = self.enable_subtree_controllers(&cur, &optional);
             }
             if let Some(parent_rel) = rel.parent() {
                 for comp in parent_rel.components() {
@@ -281,6 +381,7 @@ impl CgroupManager {
                         create_dir_all(&cur)?;
                         if cur.join("cgroup.controllers").exists() {
                             let _ = self.enable_subtree_controllers(&cur, &desired)?;
+                            let _ = self.enable_subtree_controllers(&cur, &optional);
                         }
                     }
                 }
@@ -303,29 +404,48 @@ impl CgroupManager {
     }
 
     /// Apply resource limits to an existing cgroup v2 directory.
-    pub fn apply_limits(&self, cgroup_dir: &Path, limits: &ResourceLimits) -> Result<(), CgroupError> {
+    pub fn apply_limits(
+        &self,
+        cgroup_dir: &Path,
+        limits: &ResourceLimits,
+    ) -> Result<(), CgroupError> {
         limits.validate()?;
 
         if let Some(quota_us) = limits.cpu_quota_us {
             write_string(
                 &cgroup_dir.join("cpu.max"),
-                &format!("{quota_us} {}\n", limits.cpu_period_us),
+                &format!("{} {}\n", limit_value(quota_us), limits.cpu_period_us),
             )?;
         }
         if let Some(weight) = limits.cpu_weight {
             write_string(&cgroup_dir.join("cpu.weight"), &format!("{weight}\n"))?;
         }
         if let Some(mem_max) = limits.memory_max_bytes {
-            write_string(&cgroup_dir.join("memory.max"), &format!("{mem_max}\n"))?;
+            write_string(
+                &cgroup_dir.join("memory.max"),
+                &format!("{}\n", limit_value(mem_max)),
+            )?;
         }
         if let Some(mem_high) = limits.memory_high_bytes {
-            write_string(&cgroup_dir.join("memory.high"), &format!("{mem_high}\n"))?;
+            write_string(
+                &cgroup_dir.join("memory.high"),
+                &format!("{}\n", limit_value(mem_high)),
+            )?;
         }
         if let Some(swap_max) = limits.memory_swap_max_bytes {
-            write_string(&cgroup_dir.join("memory.swap.max"), &format!("{swap_max}\n"))?;
+            // Kernels that do not count swap lack the file.
+            let is_optional = matches!(swap_max, 0 | u64::MAX);
+            write_limit(
+                &cgroup_dir.join("memory.swap.max"),
+                &limit_value(swap_max),
+                is_optional,
+            )?;
         }
         if let Some(pids_max) = limits.pids_max {
-            write_string(&cgroup_dir.join("pids.max"), &format!("{pids_max}\n"))?;
+            write_string(
+                &cgroup_dir.join("pids.max"),
+                &format!("{}\n", limit_value(pids_max)),
+            )?;
         }
         if !limits.io_limits.is_empty() {
             let lines: Vec<String> = limits
@@ -334,8 +454,39 @@ impl CgroupManager {
                 .filter_map(IoDeviceLimit::to_cgroup_line)
                 .collect();
             if !lines.is_empty() {
-                write_string(&cgroup_dir.join("io.max"), &format!("{}\n", lines.join("\n")))?;
+                write_string(
+                    &cgroup_dir.join("io.max"),
+                    &format!("{}\n", lines.join("\n")),
+                )?;
             }
+        }
+        for (name, list) in [
+            ("cpuset.cpus", &limits.cpuset_cpus),
+            ("cpuset.mems", &limits.cpuset_mems),
+        ] {
+            if let Some(list) = list {
+                write_string(&cgroup_dir.join(name), &format!("{list}\n"))?;
+            }
+        }
+        for (size, limit) in &limits.hugepage_limits {
+            // Kubelet sets 0 for all sizes that the node has, also without the controller.
+            let is_optional = matches!(*limit, 0 | u64::MAX);
+            let value = limit_value(*limit);
+            write_limit(
+                &cgroup_dir.join(format!("hugetlb.{size}.max")),
+                &value,
+                is_optional,
+            )?;
+            // Pages reserved but not used yet, since Linux 5.7.
+            write_limit(
+                &cgroup_dir.join(format!("hugetlb.{size}.rsvd.max")),
+                &value,
+                true,
+            )?;
+        }
+        for (name, value) in &limits.unified {
+            let is_optional = name == "memory.swap.max" && matches!(value.trim(), "0" | "max");
+            write_limit(&cgroup_dir.join(name), value.trim_end(), is_optional)?;
         }
         Ok(())
     }
@@ -364,10 +515,12 @@ impl CgroupManager {
             if trimmed.is_empty() {
                 continue;
             }
-            let pid = trimmed.parse::<u32>().map_err(|e| CgroupError::ParseError {
-                path: path.display().to_string(),
-                reason: format!("invalid pid '{trimmed}': {e}"),
-            })?;
+            let pid = trimmed
+                .parse::<u32>()
+                .map_err(|e| CgroupError::ParseError {
+                    path: path.display().to_string(),
+                    reason: format!("invalid pid '{trimmed}': {e}"),
+                })?;
             pids.push(pid);
         }
         Ok(pids)
@@ -435,6 +588,24 @@ fn write_string(path: &Path, content: &str) -> Result<(), CgroupError> {
         path: path.display().to_string(),
         source,
     })
+}
+
+/// How cgroup v2 writes a limit.
+fn limit_value(limit: u64) -> String {
+    match limit {
+        u64::MAX => "max".to_string(),
+        limit => limit.to_string(),
+    }
+}
+
+/// Write a limit. One that `is_optional` may lack its file.
+fn write_limit(path: &Path, value: &str, is_optional: bool) -> Result<(), CgroupError> {
+    match write_string(path, &format!("{value}\n")) {
+        Err(_) if is_optional && !path.exists() && path.parent().is_some_and(Path::is_dir) => {
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn read_string(path: &Path) -> Result<String, CgroupError> {

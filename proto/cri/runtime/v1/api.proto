@@ -64,6 +64,8 @@ message Mount {
   bool readonly = 3;
   bool selinux_relabel = 4;
   MountPropagation propagation = 5;
+  // 6 and 7 are ID mappings.
+  bool recursive_read_only = 8;
 }
 
 enum NamespaceMode {
@@ -73,12 +75,24 @@ enum NamespaceMode {
   TARGET = 3;
 }
 
+message IDMapping {
+  uint32 host_id = 1;
+  uint32 container_id = 2;
+  uint32 length = 3;
+}
+
+message UserNamespace {
+  NamespaceMode mode = 1;
+  repeated IDMapping uids = 2;
+  repeated IDMapping gids = 3;
+}
+
 message NamespaceOption {
   NamespaceMode network = 1;
   NamespaceMode pid = 2;
   NamespaceMode ipc = 3;
   string target_id = 4;
-  NamespaceMode userns_options = 5;
+  UserNamespace userns_options = 5;
 }
 
 message PortMapping {
@@ -103,10 +117,43 @@ message PodSandboxMetadata {
 
 message LinuxSandboxSecurityContext {
   NamespaceOption namespace_options = 1;
-  bool privileged = 3;
+  SELinuxOption selinux_options = 2;
+  Int64Value run_as_user = 3;
   bool readonly_rootfs = 4;
   repeated int64 supplemental_groups = 5;
-  map<string, string> sysctls = 8;
+  bool privileged = 6;
+  string seccomp_profile_path = 7;
+  Int64Value run_as_group = 8;
+  SecurityProfile seccomp = 9;
+  SecurityProfile apparmor = 10;
+  SupplementalGroupsPolicy supplemental_groups_policy = 11;
+}
+
+message Int64Value {
+  int64 value = 1;
+}
+
+message SELinuxOption {
+  string user = 1;
+  string role = 2;
+  string type = 3;
+  string level = 4;
+}
+
+message SecurityProfile {
+  enum ProfileType {
+    RuntimeDefault = 0;
+    Unconfined = 1;
+    Localhost = 2;
+    OCI = 3;
+  }
+  ProfileType profile_type = 1;
+  string localhost_ref = 2;
+}
+
+enum SupplementalGroupsPolicy {
+  Merge = 0;
+  Strict = 1;
 }
 
 message LinuxPodSandboxConfig {
@@ -224,7 +271,7 @@ message ListPodSandboxResponse {
 message ImageSpec {
   string image = 1;
   map<string, string> annotations = 2;
-  string runtime_handler = 3;
+  string runtime_handler = 19;
 }
 
 message KeyValue {
@@ -251,20 +298,47 @@ message LinuxContainerResources {
   int64 oom_score_adj = 5;
   string cpuset_cpus = 6;
   string cpuset_mems = 7;
-  int64 memory_swap_limit_in_bytes = 9;
+  repeated HugepageLimit hugepage_limits = 8;
+  map<string, string> unified = 9;
+  int64 memory_swap_limit_in_bytes = 10;
+}
+
+message HugepageLimit {
+  string page_size = 1;
+  uint64 limit = 2;
 }
 
 message Capability {
   repeated string add_capabilities = 1;
   repeated string drop_capabilities = 2;
+  repeated string add_ambient_capabilities = 3;
+}
+
+message Ulimit {
+  string name = 1;
+  Int64Value soft = 2;
+  Int64Value hard = 3;
 }
 
 message LinuxContainerSecurityContext {
   Capability capabilities = 1;
   bool privileged = 2;
   NamespaceOption namespace_options = 3;
-  bool readonly_rootfs = 5;
+  SELinuxOption selinux_options = 4;
+  Int64Value run_as_user = 5;
+  string run_as_username = 6;
+  bool readonly_rootfs = 7;
+  repeated int64 supplemental_groups = 8;
+  string apparmor_profile = 9;
+  string seccomp_profile_path = 10;
   bool no_new_privs = 11;
+  Int64Value run_as_group = 12;
+  repeated string masked_paths = 13;
+  repeated string readonly_paths = 14;
+  SecurityProfile seccomp = 15;
+  SecurityProfile apparmor = 16;
+  SupplementalGroupsPolicy supplemental_groups_policy = 17;
+  repeated Ulimit ulimits = 19;
 }
 
 message LinuxContainerConfig {
@@ -519,7 +593,7 @@ message ListContainerStatsResponse {
 message LinuxPodSandboxStats {
   CpuUsage cpu = 1;
   MemoryUsage memory = 2;
-  repeated ContainerStats containers = 7;
+  repeated ContainerStats containers = 5;
 }
 
 message PodSandboxStats {
@@ -548,8 +622,12 @@ message ListPodSandboxStatsResponse {
   repeated PodSandboxStats stats = 1;
 }
 
+message NetworkConfig {
+  string pod_cidr = 1;
+}
+
 message RuntimeConfig {
-  string network_config_pod_cidr = 1;
+  NetworkConfig network_config = 1;
 }
 
 message UpdateRuntimeConfigRequest {

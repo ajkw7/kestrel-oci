@@ -7,7 +7,9 @@ pub mod simulated;
 #[cfg(target_os = "linux")]
 pub mod linux_mount;
 
-pub use options::{escape_mount_path, inspect_upper_diff, OverlayLayout, UpperDiffEntry, UpperDiffKind};
+pub use options::{
+    escape_mount_path, inspect_upper_diff, OverlayLayout, UpperDiffEntry, UpperDiffKind,
+};
 pub use simulated::SimulatedOverlayBackend;
 
 #[cfg(target_os = "linux")]
