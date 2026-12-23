@@ -4,7 +4,8 @@ use clap::{Parser, Subcommand};
 use kestrel_cgroups::ResourceLimits;
 use kestrel_oci::{ImageRef, ImageStore, Platform, RegistryClient};
 use kestrel_runtime::{
-    ContainerCreateConfig, ContainerRuntime, MountSpec, SimulatedContainerRuntime,
+    ContainerCreateConfig, ContainerRuntime, ContainerStdio, MountSpec, SecurityConfig,
+    SimulatedContainerRuntime,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,12 +35,13 @@ enum Commands {
         image: String,
         #[arg(long)]
         insecure_http: bool,
-        #[arg(long, default_value = "linux/amd64")]
-        platform: String,
+        /// Platform to pull, such as linux/arm64 [default: linux on the host's architecture]
+        #[arg(long)]
+        platform: Option<String>,
     },
     /// List locally pulled OCI images.
     Images,
-    /// Remove an image reference from the local store.
+    /// Remove an image from the local store, and the files that no other image or container needs.
     Rmi { image: String },
     /// Create and run a container from a locally pulled (or remote) OCI image.
     Run {
@@ -111,8 +113,13 @@ enum Commands {
     },
 }
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    kestrel_runtime::run_helper_if_asked();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
@@ -126,7 +133,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             platform,
         } => {
             let img_ref = ImageRef::from_str(&image)?;
-            let plat = parse_platform(&platform);
+            let plat = platform
+                .as_deref()
+                .map_or_else(Platform::default, parse_platform);
             let client = RegistryClient::new()
                 .with_platform(plat)
                 .with_insecure_http(insecure_http);
@@ -144,7 +153,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if images.is_empty() {
                 println!("No images in local store.");
             } else {
-                println!("{:<52} {:<20} {:>6} {:>10}", "REFERENCE", "DIGEST", "LAYERS", "SIZE");
+                println!(
+                    "{:<52} {:<20} {:>6} {:>10}",
+                    "REFERENCE", "DIGEST", "LAYERS", "SIZE"
+                );
                 for img in images {
                     let short_digest = img.manifest_digest.chars().take(19).collect::<String>();
                     println!(
@@ -159,7 +171,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Rmi { image } => {
             let img_ref = ImageRef::from_str(&image)?;
-            image_store.remove_image(&img_ref)?;
+            let state_dir = cli.state_dir.join("runtime");
+            #[cfg(target_os = "linux")]
+            let containers = kestrel_runtime::LinuxContainerRuntime::open(state_dir)?;
+            #[cfg(not(target_os = "linux"))]
+            let containers = kestrel_runtime::StateStore::open(state_dir)?;
+            image_store.remove_image(&img_ref, || containers.lower_dirs_in_use())?;
             println!("Removed {img_ref}");
         }
         Commands::Run {
@@ -177,6 +194,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cmd,
         } => {
             let img_ref = ImageRef::from_str(&image)?;
+            // The image's files must stay until the container is recorded.
+            let hold = image_store.hold().await?;
             let meta = match image_store.get_image(&img_ref) {
                 Ok(m) => m,
                 Err(_) => {
@@ -184,8 +203,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     client.pull_image(&img_ref, &image_store).await?
                 }
             };
-            let id = name.unwrap_or_else(|| format!("kestrel-{}", &Uuid::new_v4().simple().to_string()[..8]));
-            let resources = ResourceLimits::from_k8s_spec(cpus.as_deref(), memory.as_deref(), pids_max)?;
+            let id = name.unwrap_or_else(|| {
+                format!("kestrel-{}", &Uuid::new_v4().simple().to_string()[..8])
+            });
+            let resources =
+                ResourceLimits::from_k8s_spec(cpus.as_deref(), memory.as_deref(), pids_max)?;
             let mounts = parse_volumes(&volumes)?;
             let cfg = ContainerCreateConfig {
                 id: id.clone(),
@@ -196,13 +218,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cwd: None,
                 hostname,
                 resources,
+                device_rules: Vec::new(),
                 namespaces: ContainerCreateConfig::default_namespaces(),
+                pid_namespace_of: None,
+                network_namespace: None,
+                ipc_namespace: None,
                 mounts,
                 readonly_rootfs: false,
                 rootless,
                 annotations: BTreeMap::new(),
+                security: SecurityConfig::default(),
+                stdio: ContainerStdio::default(),
             };
             let state = run_with_runtime(&cli.state_dir, simulate, |rt| rt.run_container(cfg))?;
+            drop(hold);
             println!("{}", serde_json::to_string_pretty(&state)?);
         }
         Commands::Ps { all, simulate } => {
@@ -232,7 +261,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             timeout,
             simulate,
         } => {
-            let state = run_with_runtime(&cli.state_dir, simulate, |rt| rt.stop_container(&id, timeout))?;
+            let state = run_with_runtime(&cli.state_dir, simulate, |rt| {
+                rt.stop_container(&id, timeout)
+            })?;
             println!("Stopped {} ({:?})", state.id, state.status);
         }
         Commands::Rm {
@@ -240,7 +271,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             force,
             simulate,
         } => {
-            run_with_runtime(&cli.state_dir, simulate, |rt| rt.delete_container(&id, force))?;
+            run_with_runtime(&cli.state_dir, simulate, |rt| {
+                rt.delete_container(&id, force)
+            })?;
             println!("Removed {id}");
         }
         Commands::Oci { opts, action } => {
@@ -254,7 +287,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run_with_runtime<T, F>(state_dir: &Path, simulate: bool, f: F) -> Result<T, Box<dyn std::error::Error>>
+fn run_with_runtime<T, F>(
+    state_dir: &Path,
+    simulate: bool,
+    f: F,
+) -> Result<T, Box<dyn std::error::Error>>
 where
     F: FnOnce(&dyn ContainerRuntime) -> Result<T, kestrel_runtime::RuntimeError>,
 {

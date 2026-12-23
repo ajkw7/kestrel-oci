@@ -16,6 +16,16 @@ pub enum RegistryCredentials {
 }
 
 impl RegistryCredentials {
+    /// Decode the `auth` field of a Docker config: base64 of `username:password`.
+    pub fn from_docker_auth(encoded: &str) -> Option<Self> {
+        let decoded = String::from_utf8(BASE64.decode(encoded.trim()).ok()?).ok()?;
+        let (username, password) = decoded.split_once(':')?;
+        Some(Self::Basic {
+            username: username.to_string(),
+            password: password.trim_end_matches('\0').to_string(),
+        })
+    }
+
     pub fn authorization_header(&self) -> Option<String> {
         match self {
             Self::Anonymous => None,
@@ -139,7 +149,11 @@ fn parse_auth_params(input: &str) -> Vec<(String, String)> {
         while i < chars.len() && chars[i] != '=' && chars[i] != ',' {
             i += 1;
         }
-        let key: String = chars[key_start..i].iter().collect::<String>().trim().to_string();
+        let key: String = chars[key_start..i]
+            .iter()
+            .collect::<String>()
+            .trim()
+            .to_string();
         if i >= chars.len() || chars[i] != '=' {
             break;
         }
@@ -164,7 +178,11 @@ fn parse_auth_params(input: &str) -> Vec<(String, String)> {
             while i < chars.len() && chars[i] != ',' {
                 i += 1;
             }
-            chars[val_start..i].iter().collect::<String>().trim().to_string()
+            chars[val_start..i]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_string()
         };
 
         if !key.is_empty() {

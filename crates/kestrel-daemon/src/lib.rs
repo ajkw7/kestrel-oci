@@ -1,13 +1,19 @@
 use thiserror::Error;
 
+mod cni;
+mod container_log;
 pub mod cri;
 pub mod proto;
+mod sandbox_files;
 pub mod server;
 pub mod service;
+pub mod streaming;
 
+pub use cni::CniConfig;
 pub use cri::KestrelCriService;
 pub use server::{start_server, start_server_with_cri, BoundEndpoint, ListenEndpoint};
 pub use service::{KestrelRuntimeService, RuntimeBackend};
+pub use streaming::StreamingServer;
 
 #[derive(Debug, Error)]
 pub enum DaemonError {

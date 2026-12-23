@@ -19,6 +19,7 @@ type FakeRuntime struct {
 	nextPID    uint32
 	images     map[string]*runtimepb.StoredImageInfo
 	pullErrors map[string]error
+	deleteErr  error
 	containers map[string]*runtimepb.ContainerState
 }
 
@@ -39,6 +40,13 @@ func (f *FakeRuntime) SetPullError(image string, err error) {
 	} else {
 		f.pullErrors[image] = err
 	}
+}
+
+// SetDeleteError makes DeleteContainer fail with err until it is called with nil.
+func (f *FakeRuntime) SetDeleteError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteErr = err
 }
 
 func (f *FakeRuntime) Health(_ context.Context) (*runtimepb.HealthResponse, error) {
@@ -118,6 +126,9 @@ func (f *FakeRuntime) StopContainer(_ context.Context, id string, _ uint64) (*ru
 func (f *FakeRuntime) DeleteContainer(_ context.Context, id string, force bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
 	st, ok := f.containers[id]
 	if !ok {
 		return fmt.Errorf("container %q not found", id)

@@ -13,8 +13,10 @@ default = ["tls"]
 tls = ["kestrel-oci/tls"]
 
 [dependencies]
+axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 kestrel-cgroups.workspace = true
 kestrel-oci.workspace = true
 kestrel-runtime.workspace = true
@@ -35,6 +37,7 @@ protoc-bin-vendored.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio-tungstenite = "0.29"
 
 [lints]
 workspace = true

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -153,7 +154,7 @@ func (s *Server) PublishImage(repo, tag string, entrypoint, env []string, layers
 	}
 
 	cfgFile := imageConfigFile{
-		Architecture: "amd64",
+		Architecture: runtime.GOARCH,
 		OS:           "linux",
 		Config: &containerConfig{
 			Entrypoint: entrypoint,
@@ -199,7 +200,7 @@ func (s *Server) PublishImage(repo, tag string, entrypoint, env []string, layers
 				MediaType: mediaTypeOCIManifest,
 				Digest:    manifestDigest,
 				Size:      int64(len(manifestBytes)),
-				Platform:  &platform{OS: "linux", Architecture: "amd64"},
+				Platform:  &platform{OS: "linux", Architecture: runtime.GOARCH},
 			},
 		},
 	}

@@ -117,9 +117,7 @@ pub fn parse_memory_bytes(raw: &str) -> Result<u64, CgroupError> {
         ));
     }
 
-    let split_idx = s
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(s.len());
+    let split_idx = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num_str, suffix) = s.split_at(split_idx);
 
     if num_str.is_empty() {

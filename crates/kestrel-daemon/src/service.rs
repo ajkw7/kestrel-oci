@@ -1,10 +1,11 @@
 use kestrel_cgroups::{CgroupError, ResourceLimits};
 use kestrel_oci::{ImageRef, ImageStore, OciError, Platform, RegistryClient, StoredImageMetadata};
 use kestrel_runtime::{
-    ContainerCreateConfig, ContainerRuntime, ContainerStatus, MountSpec, NamespaceType, OciState,
-    RuntimeError, SimulatedContainerRuntime,
+    ContainerCreateConfig, ContainerRuntime, ContainerStatus, ContainerStdio, MountSpec,
+    NamespaceType, OciState, RuntimeError, SecurityConfig, SimulatedContainerRuntime,
 };
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
@@ -32,6 +33,15 @@ impl RuntimeBackend {
             Self::Simulated(_) => "simulated",
             #[cfg(target_os = "linux")]
             Self::Linux(_) => "linux",
+        }
+    }
+
+    /// The image layers that must not be deleted.
+    pub(crate) fn lower_dirs_in_use(&self) -> Result<Vec<PathBuf>, RuntimeError> {
+        match self {
+            Self::Simulated(rt) => rt.state_store().lower_dirs_in_use(),
+            #[cfg(target_os = "linux")]
+            Self::Linux(rt) => rt.lower_dirs_in_use(),
         }
     }
 
@@ -85,7 +95,7 @@ impl RuntimeService for KestrelRuntimeService {
                 req.os
             },
             architecture: if req.architecture.is_empty() {
-                "amd64".to_string()
+                Platform::default().architecture
             } else {
                 req.architecture
             },
@@ -127,10 +137,13 @@ impl RuntimeService for KestrelRuntimeService {
         let req = request.into_inner();
         let img_ref = ImageRef::from_str(&req.image).map_err(oci_err_to_status)?;
         let store = self.image_store.clone();
-        tokio::task::spawn_blocking(move || store.remove_image(&img_ref))
-            .await
-            .map_err(join_err_to_status)?
-            .map_err(oci_err_to_status)?;
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            store.remove_image(&img_ref, || backend.lower_dirs_in_use())
+        })
+        .await
+        .map_err(join_err_to_status)?
+        .map_err(oci_err_to_status)?;
 
         Ok(Response::new(RemoveImageResponse {}))
     }
@@ -142,6 +155,8 @@ impl RuntimeService for KestrelRuntimeService {
         let req = request.into_inner();
         let img_ref = ImageRef::from_str(&req.image).map_err(oci_err_to_status)?;
 
+        // The image's files must stay until the container is recorded.
+        let hold = self.image_store.hold().await.map_err(oci_err_to_status)?;
         let store_lookup = self.image_store.clone();
         let img_ref_lookup = img_ref.clone();
         let cached = tokio::task::spawn_blocking(move || store_lookup.get_image(&img_ref_lookup))
@@ -160,12 +175,10 @@ impl RuntimeService for KestrelRuntimeService {
         };
 
         let resources = match req.resources {
-            Some(r) => ResourceLimits::from_k8s_spec(
-                r.cpu.as_deref(),
-                r.memory.as_deref(),
-                r.pids_max,
-            )
-            .map_err(cgroup_err_to_status)?,
+            Some(r) => {
+                ResourceLimits::from_k8s_spec(r.cpu.as_deref(), r.memory.as_deref(), r.pids_max)
+                    .map_err(cgroup_err_to_status)?
+            }
             None => ResourceLimits::default(),
         };
 
@@ -200,18 +213,28 @@ impl RuntimeService for KestrelRuntimeService {
             cwd: req.cwd.filter(|s| !s.is_empty()),
             hostname: req.hostname.filter(|s| !s.is_empty()),
             resources,
+            device_rules: Vec::new(),
             namespaces,
+            pid_namespace_of: None,
+            network_namespace: None,
+            ipc_namespace: None,
             mounts,
             readonly_rootfs: req.readonly_rootfs,
             rootless,
             annotations,
+            security: SecurityConfig::default(),
+            stdio: ContainerStdio::default(),
         };
 
         let backend = self.backend.clone();
-        let state = tokio::task::spawn_blocking(move || backend.as_runtime().run_container(cfg))
-            .await
-            .map_err(join_err_to_status)?
-            .map_err(runtime_err_to_status)?;
+        // This goes on if the client gives up, so it takes the hold along.
+        let state = tokio::task::spawn_blocking(move || {
+            let _hold = hold;
+            backend.as_runtime().run_container(cfg)
+        })
+        .await
+        .map_err(join_err_to_status)?
+        .map_err(runtime_err_to_status)?;
 
         Ok(Response::new(RunContainerResponse {
             state: Some(oci_state_to_proto(&state)),
@@ -225,7 +248,9 @@ impl RuntimeService for KestrelRuntimeService {
         let req = request.into_inner();
         let backend = self.backend.clone();
         let state = tokio::task::spawn_blocking(move || {
-            backend.as_runtime().stop_container(&req.id, req.timeout_secs)
+            backend
+                .as_runtime()
+                .stop_container(&req.id, req.timeout_secs)
         })
         .await
         .map_err(join_err_to_status)?
@@ -446,6 +471,7 @@ fn runtime_err_to_status(err: RuntimeError) -> Status {
         RuntimeError::AlreadyExists(_) => Status::already_exists(err.to_string()),
         RuntimeError::InvalidContainerId(_)
         | RuntimeError::EmptyCommand
+        | RuntimeError::InvalidConfig(_)
         | RuntimeError::InvalidCString(_) => Status::invalid_argument(err.to_string()),
         _ => Status::internal(err.to_string()),
     }

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-use crate::options::{OverlayLayout, OPAQUE_WHITEOUT, WHITEOUT_PREFIX};
+use crate::options::{is_char_zero_zero, OverlayLayout, OPAQUE_WHITEOUT, WHITEOUT_PREFIX};
 use crate::{OverlayBackend, OverlayError};
 
 pub const OVERLAY_METADATA_FILE: &str = ".kestrel-overlay.json";
@@ -16,7 +16,8 @@ struct SimulatedOverlayMetadata {
 /// Cross-platform simulated OverlayFS backend.
 ///
 /// Replays `lower_dirs` bottom-to-top followed by `upper_dir` into `merged_dir`,
-/// honoring OCI whiteout files (`.wh.<name>`) and opaque directory markers (`.wh..wh..opq`).
+/// honoring OCI whiteout files (`.wh.<name>`) and opaque directory markers (`.wh..wh..opq`),
+/// and on Linux their OverlayFS forms (0:0 character devices and `trusted.overlay.opaque`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SimulatedOverlayBackend;
 
@@ -81,7 +82,11 @@ fn apply_layer_dir(src_dir: &Path, dst_dir: &Path) -> Result<(), OverlayError> {
 
     // Process opaque whiteout marker first so files created in this same layer survive.
     let opaque_marker = src_dir.join(OPAQUE_WHITEOUT);
-    if opaque_marker.exists() {
+    #[cfg(target_os = "linux")]
+    let opaque_xattr = crate::linux_mount::has_opaque_xattr(src_dir);
+    #[cfg(not(target_os = "linux"))]
+    let opaque_xattr = false;
+    if opaque_marker.exists() || opaque_xattr {
         clear_dir_contents(dst_dir)?;
     }
 
@@ -111,7 +116,9 @@ fn apply_layer_dir(src_dir: &Path, dst_dir: &Path) -> Result<(), OverlayError> {
             source,
         })?;
 
-        if meta.is_dir() {
+        if is_char_zero_zero(&meta) {
+            remove_path_if_exists(&dst_path)?;
+        } else if meta.is_dir() {
             apply_layer_dir(&src_path, &dst_path)?;
         } else if meta.is_file() {
             if let Some(parent) = dst_path.parent() {

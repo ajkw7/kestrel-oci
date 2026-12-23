@@ -3,10 +3,13 @@ package controller
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
+	"github.com/ajkw7/kestrel-oci/operator/api/v1alpha1"
 	"github.com/ajkw7/kestrel-oci/operator/pkg/kube"
 	"github.com/ajkw7/kestrel-oci/operator/pkg/reconciler"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type namespacedName struct {
@@ -15,7 +18,7 @@ type namespacedName struct {
 }
 
 // Controller is a lightweight event-driven Kubernetes Watch + periodic resync loop
-// with a deduplicated FIFO queue and exponential backoff.
+// with a deduplicated FIFO queue and exponential backoff per workload.
 type Controller struct {
 	kube           *kube.Client
 	reconciler     *reconciler.Reconciler
@@ -40,15 +43,27 @@ func New(kubeClient *kube.Client, rec *reconciler.Reconciler, namespace string, 
 	}
 }
 
+// seenVersion is what a change of a workload other than of its status changes.
+type seenVersion struct {
+	uid        types.UID
+	generation int64
+	deleting   bool
+	finalizers string
+}
+
+// Run reconciles one workload at a time. A retry only waits in a map until it is due, so it neither
+// runs next to another reconcile nor holds up other workloads.
 func (c *Controller) Run(ctx context.Context) error {
 	c.logger.Info("starting native kestrel MicroWorkload controller", "namespace", c.namespace)
 
 	var queue []namespacedName
-	backoff := 500 * time.Millisecond
+	retries := make(map[namespacedName]time.Time)
+	failures := make(map[namespacedName]int)
+	seen := make(map[namespacedName]seenVersion)
 	lastRV := ""
 
-	enqueue := func(ns, name string) {
-		key := namespacedName{namespace: ns, name: name}
+	enqueue := func(key namespacedName) {
+		delete(retries, key)
 		for _, existing := range queue {
 			if existing == key {
 				return
@@ -56,16 +71,40 @@ func (c *Controller) Run(ctx context.Context) error {
 		}
 		queue = append(queue, key)
 	}
-
-	if list, err := c.kube.ListWorkloads(ctx, c.namespace); err == nil {
+	// changed tells whether more than the status is new, which this controller writes itself.
+	changed := func(wl *v1alpha1.MicroWorkload) bool {
+		key := namespacedName{namespace: wl.Namespace, name: wl.Name}
+		version := seenVersion{wl.UID, wl.Generation, wl.DeletionTimestamp != nil, strings.Join(wl.Finalizers, ",")}
+		old, known := seen[key]
+		seen[key] = version
+		return !known || old != version
+	}
+	resync := func() {
+		list, err := c.kube.ListWorkloads(ctx, c.namespace)
+		if err != nil {
+			return
+		}
 		if list.ResourceVersion != "" {
 			lastRV = list.ResourceVersion
 		}
-		for _, item := range list.Items {
-			enqueue(item.Namespace, item.Name)
+		listed := make(map[namespacedName]bool, len(list.Items))
+		for i := range list.Items {
+			key := namespacedName{namespace: list.Items[i].Namespace, name: list.Items[i].Name}
+			listed[key] = true
+			// A workload that waits for its retry goes on waiting, unless it was changed.
+			if _, waiting := retries[key]; changed(&list.Items[i]) || !waiting {
+				enqueue(key)
+			}
+		}
+		for key := range seen {
+			if !listed[key] {
+				delete(seen, key)
+				enqueue(key)
+			}
 		}
 	}
 
+	resync()
 	watchCh, _ := c.kube.WatchWorkloads(ctx, c.namespace, lastRV)
 	ticker := time.NewTicker(c.resyncInterval)
 	defer ticker.Stop()
@@ -81,48 +120,46 @@ func (c *Controller) Run(ctx context.Context) error {
 
 			action, err := c.reconciler.Reconcile(ctx, item.namespace, item.name)
 			if err != nil {
-				c.logger.Warn("reconcile error; backing off", "namespace", item.namespace, "name", item.name, "error", err)
-				select {
-				case <-time.After(backoff):
-				case <-ctx.Done():
-					return nil
-				}
-				backoff *= 2
-				if backoff > 30*time.Second {
-					backoff = 30 * time.Second
-				}
+				delay := min(500*time.Millisecond<<min(failures[item], 6), 30*time.Second)
+				failures[item]++
+				c.logger.Warn("reconcile error; backing off", "namespace", item.namespace, "name", item.name, "delay", delay, "error", err)
+				retries[item] = time.Now().Add(delay)
 				continue
 			}
 
-			backoff = 500 * time.Millisecond
+			delete(failures, item)
 			switch action.Kind {
 			case reconciler.ActionRequeueImmediate:
-				enqueue(item.namespace, item.name)
+				enqueue(item)
 			case reconciler.ActionRequeueAfter:
-				delay := action.RequeueAfter
-				go func(ns, name string) {
-					select {
-					case <-time.After(delay):
-						_, _ = c.reconciler.Reconcile(ctx, ns, name)
-					case <-ctx.Done():
-					}
-				}(item.namespace, item.name)
+				retries[item] = time.Now().Add(action.RequeueAfter)
 			}
+		}
+
+		var retryCh <-chan time.Time
+		if len(retries) > 0 {
+			var next time.Time
+			for _, due := range retries {
+				if next.IsZero() || due.Before(next) {
+					next = due
+				}
+			}
+			retryCh = time.After(time.Until(next))
 		}
 
 		select {
 		case <-ctx.Done():
 			c.logger.Info("native kestrel controller shutting down")
 			return nil
-		case <-ticker.C:
-			if list, err := c.kube.ListWorkloads(ctx, c.namespace); err == nil {
-				if list.ResourceVersion != "" {
-					lastRV = list.ResourceVersion
-				}
-				for _, item := range list.Items {
-					enqueue(item.Namespace, item.Name)
+		case <-retryCh:
+			now := time.Now()
+			for key, due := range retries {
+				if !due.After(now) {
+					enqueue(key)
 				}
 			}
+		case <-ticker.C:
+			resync()
 			if watchCh == nil {
 				watchCh, _ = c.kube.WatchWorkloads(ctx, c.namespace, lastRV)
 			}
@@ -136,10 +173,17 @@ func (c *Controller) Run(ctx context.Context) error {
 				watchCh = nil
 				continue
 			}
-			if res.Event.Object.ResourceVersion != "" {
-				lastRV = res.Event.Object.ResourceVersion
+			wl := &res.Event.Object
+			if wl.ResourceVersion != "" {
+				lastRV = wl.ResourceVersion
 			}
-			enqueue(res.Event.Object.Namespace, res.Event.Object.Name)
+			key := namespacedName{namespace: wl.Namespace, name: wl.Name}
+			if res.Event.Type == "DELETED" {
+				delete(seen, key)
+				enqueue(key)
+			} else if changed(wl) {
+				enqueue(key)
+			}
 		}
 	}
 }

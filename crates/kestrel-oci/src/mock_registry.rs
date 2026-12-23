@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
+use crate::auth::RegistryCredentials;
 use crate::registry::sha256_digest;
 use crate::spec::{
     ContainerConfig, Descriptor, ImageConfigFile, ImageIndex, ImageManifest, Platform, RootFs,
@@ -42,6 +43,7 @@ struct RegistryState {
     blobs: HashMap<String, Vec<u8>>,               // key: "sha256:..." -> bytes
     require_bearer: bool,
     valid_token: String,
+    required_login: Option<String>, // Authorization header the token endpoint insists on
     base_url: String,
 }
 
@@ -111,7 +113,7 @@ impl MockRegistry {
         }
 
         let cfg_file = ImageConfigFile {
-            architecture: "amd64".to_string(),
+            architecture: Platform::default().architecture,
             os: "linux".to_string(),
             config: Some(config),
             rootfs: RootFs {
@@ -163,6 +165,24 @@ impl MockRegistry {
         Ok(manifest_digest)
     }
 
+    /// Hand out tokens only to clients that log in as `username`.
+    pub async fn require_login(&self, username: &str, password: &str) {
+        let creds = RegistryCredentials::Basic {
+            username: username.to_string(),
+            password: password.to_string(),
+        };
+        self.state.write().await.required_login = creds.authorization_header();
+    }
+
+    /// Serve other manifest bytes for `<repo>` at `reference` (a tag or digest).
+    pub async fn tamper_manifest(&self, repo: &str, reference: &str, bad_bytes: Vec<u8>) {
+        let mut st = self.state.write().await;
+        st.manifests.insert(
+            format!("{repo}:{reference}"),
+            (MEDIA_TYPE_OCI_MANIFEST.to_string(), bad_bytes),
+        );
+    }
+
     /// Overwrite a stored blob with tampered bytes (for testing SHA-256 verification).
     pub async fn tamper_blob(&self, digest: &str, bad_bytes: Vec<u8>) {
         let mut st = self.state.write().await;
@@ -181,9 +201,16 @@ struct TokenQuery {
 async fn handle_token(
     State(state): State<Arc<RwLock<RegistryState>>>,
     Query(_q): Query<TokenQuery>,
-) -> impl IntoResponse {
+    headers: HeaderMap,
+) -> Response {
     let st = state.read().await;
-    Json(serde_json::json!({ "token": st.valid_token }))
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if st.required_login.is_some() && st.required_login.as_deref() != supplied {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(serde_json::json!({ "token": st.valid_token })).into_response()
 }
 
 async fn handle_v2(
@@ -200,7 +227,9 @@ async fn handle_v2(
             .and_then(|v| v.to_str().ok());
         if supplied != Some(expected.as_str()) {
             let realm = format!("{}/token", st.base_url);
-            let challenge = format!("Bearer realm=\"{realm}\",service=\"kestrel-mock\",scope=\"repository:pull\"");
+            let challenge = format!(
+                "Bearer realm=\"{realm}\",service=\"kestrel-mock\",scope=\"repository:pull\""
+            );
             return Response::builder()
                 .status(StatusCode::UNAUTHORIZED)
                 .header(header::WWW_AUTHENTICATE, challenge)

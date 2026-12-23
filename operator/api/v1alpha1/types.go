@@ -144,6 +144,7 @@ const (
 	PhasePending     WorkloadPhase = "Pending"
 	PhaseRunning     WorkloadPhase = "Running"
 	PhaseDegraded    WorkloadPhase = "Degraded"
+	PhaseSucceeded   WorkloadPhase = "Succeeded" // every replica has finished and is not restarted
 	PhaseFailed      WorkloadPhase = "Failed"
 	PhaseTerminating WorkloadPhase = "Terminating"
 )

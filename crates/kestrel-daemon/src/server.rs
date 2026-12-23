@@ -81,15 +81,19 @@ pub async fn start_server_with_cri(
     cri_svc: Option<KestrelCriService>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(BoundEndpoint, JoinHandle<Result<(), DaemonError>>), DaemonError> {
-    let cri_rt = cri_svc.as_ref().map(|c| CriRuntimeServiceServer::new(c.clone()));
+    let cri_rt = cri_svc
+        .as_ref()
+        .map(|c| CriRuntimeServiceServer::new(c.clone()));
     let cri_img = cri_svc.map(CriImageServiceServer::new);
 
     match listen {
         ListenEndpoint::Tcp(addr) => {
-            let listener = TcpListener::bind(addr).await.map_err(|source| DaemonError::Io {
-                path: addr.to_string(),
-                source,
-            })?;
+            let listener = TcpListener::bind(addr)
+                .await
+                .map_err(|source| DaemonError::Io {
+                    path: addr.to_string(),
+                    source,
+                })?;
             let bound = listener.local_addr().map_err(|source| DaemonError::Io {
                 path: addr.to_string(),
                 source,

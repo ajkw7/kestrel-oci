@@ -1,8 +1,11 @@
-use kestrel_cgroups::ResourceLimits;
+use kestrel_cgroups::{DeviceAccess, DeviceKind, DeviceRule, ResourceLimits};
 use kestrel_oci::{resolve_command, StoredImageMetadata};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::rootfs_files::{resolve_user, UserIds};
+use crate::seccomp::{SeccompConfig, SeccompProfile};
 
 pub const OCI_RUNTIME_VERSION: &str = "1.0.2";
 
@@ -43,6 +46,51 @@ pub struct IdMapping {
     pub size: u32,
 }
 
+/// Linux capability names, indexed by capability number.
+pub const CAPABILITY_NAMES: [&str; 41] = [
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_DAC_READ_SEARCH",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_SETGID",
+    "CAP_SETUID",
+    "CAP_SETPCAP",
+    "CAP_LINUX_IMMUTABLE",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_NET_BROADCAST",
+    "CAP_NET_ADMIN",
+    "CAP_NET_RAW",
+    "CAP_IPC_LOCK",
+    "CAP_IPC_OWNER",
+    "CAP_SYS_MODULE",
+    "CAP_SYS_RAWIO",
+    "CAP_SYS_CHROOT",
+    "CAP_SYS_PTRACE",
+    "CAP_SYS_PACCT",
+    "CAP_SYS_ADMIN",
+    "CAP_SYS_BOOT",
+    "CAP_SYS_NICE",
+    "CAP_SYS_RESOURCE",
+    "CAP_SYS_TIME",
+    "CAP_SYS_TTY_CONFIG",
+    "CAP_MKNOD",
+    "CAP_LEASE",
+    "CAP_AUDIT_WRITE",
+    "CAP_AUDIT_CONTROL",
+    "CAP_SETFCAP",
+    "CAP_MAC_OVERRIDE",
+    "CAP_MAC_ADMIN",
+    "CAP_SYSLOG",
+    "CAP_WAKE_ALARM",
+    "CAP_BLOCK_SUSPEND",
+    "CAP_AUDIT_READ",
+    "CAP_PERFMON",
+    "CAP_BPF",
+    "CAP_CHECKPOINT_RESTORE",
+];
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitiesSpec {
     #[serde(default)]
@@ -55,7 +103,148 @@ pub struct CapabilitiesSpec {
     pub permitted: Vec<String>,
 }
 
+/// Paths under `/proc` and `/sys` hidden from containers that bring no list of their own.
+const DEFAULT_MASKED_PATHS: [&str; 11] = [
+    "/proc/acpi",
+    "/proc/asound",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/sched_debug",
+    "/proc/scsi",
+    "/proc/timer_list",
+    "/proc/timer_stats",
+    "/sys/devices/virtual/powercap",
+    "/sys/firmware",
+];
+
+/// Paths made read-only for containers that bring no list of their own.
+const DEFAULT_READONLY_PATHS: [&str; 5] = [
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+];
+
+/// Names of the POSIX resource limits, indexed by their Linux number (except on MIPS and SPARC).
+pub const RLIMIT_NAMES: [&str; 16] = [
+    "RLIMIT_CPU",
+    "RLIMIT_FSIZE",
+    "RLIMIT_DATA",
+    "RLIMIT_STACK",
+    "RLIMIT_CORE",
+    "RLIMIT_RSS",
+    "RLIMIT_NPROC",
+    "RLIMIT_NOFILE",
+    "RLIMIT_MEMLOCK",
+    "RLIMIT_AS",
+    "RLIMIT_LOCKS",
+    "RLIMIT_SIGPENDING",
+    "RLIMIT_MSGQUEUE",
+    "RLIMIT_NICE",
+    "RLIMIT_RTPRIO",
+    "RLIMIT_RTTIME",
+];
+
+/// A resource limit; `u64::MAX` means unlimited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rlimit {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub soft: u64,
+    pub hard: u64,
+}
+
+/// Security settings requested for a container. The default leaves everything to the image and
+/// the runtime's defaults.
+#[derive(Debug, Clone, Default)]
+pub struct SecurityConfig {
+    /// `user[:group]`, by name or number, instead of the image's `USER`.
+    pub user: Option<String>,
+    /// Groups in addition to those the image lists for the user.
+    pub supplemental_groups: Vec<u32>,
+    /// Use only `supplemental_groups`, not the image's.
+    pub ignore_image_groups: bool,
+    /// Capabilities to add to or drop from the default set, with or without `CAP_`, or `ALL`.
+    pub cap_add: Vec<String>,
+    pub cap_drop: Vec<String>,
+    /// Replaces the default list when not empty.
+    pub masked_paths: Vec<String>,
+    /// Replaces the default list when not empty.
+    pub readonly_paths: Vec<String>,
+    pub rlimits: Vec<Rlimit>,
+    pub seccomp: SeccompConfig,
+    pub apparmor: AppArmorConfig,
+    /// Kernel settings of the container's own namespaces.
+    pub sysctls: BTreeMap<String, String>,
+    /// OOM killer score adjustment (`-1000..=1000`).
+    pub oom_score_adj: Option<i32>,
+    /// Let setuid programs and file capabilities work, by running without `no_new_privs`. They give no
+    /// more than the capabilities that the container may have.
+    pub allow_new_privileges: bool,
+}
+
+/// The AppArmor profile that confines a container.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AppArmorConfig {
+    #[default]
+    Unconfined,
+    /// `KESTREL_APPARMOR_PROFILE`, or none on hosts without AppArmor.
+    RuntimeDefault,
+    /// A profile by the name it is loaded under.
+    Profile(String),
+}
+
 impl CapabilitiesSpec {
+    /// The default set changed by `add` and `drop`. `ALL` applies before single names, and
+    /// dropping wins over adding.
+    fn adjusted(add: &[String], drop: &[String]) -> Result<Self, crate::RuntimeError> {
+        let parse = |names: &[String]| -> Result<(bool, Vec<String>), crate::RuntimeError> {
+            let mut all = false;
+            let mut caps = Vec::new();
+            for name in names {
+                let upper = name.to_ascii_uppercase();
+                let full = if upper.starts_with("CAP_") {
+                    upper.clone()
+                } else {
+                    format!("CAP_{upper}")
+                };
+                if upper == "ALL" {
+                    all = true;
+                } else if CAPABILITY_NAMES.contains(&full.as_str()) {
+                    caps.push(full);
+                } else {
+                    return Err(crate::RuntimeError::InvalidConfig(format!(
+                        "unknown capability '{name}'"
+                    )));
+                }
+            }
+            Ok((all, caps))
+        };
+        let (add_all, add) = parse(add)?;
+        let (drop_all, drop) = parse(drop)?;
+        let mut caps = if drop_all {
+            Vec::new()
+        } else if add_all {
+            CAPABILITY_NAMES.map(String::from).to_vec()
+        } else {
+            Self::default_minimal().bounding
+        };
+        for cap in add {
+            if !caps.contains(&cap) {
+                caps.push(cap);
+            }
+        }
+        caps.retain(|cap| !drop.contains(cap));
+        Ok(Self {
+            bounding: caps.clone(),
+            effective: caps.clone(),
+            inheritable: Vec::new(),
+            permitted: caps,
+        })
+    }
+
     pub fn default_minimal() -> Self {
         let caps = vec![
             "CAP_CHOWN".to_string(),
@@ -90,9 +279,23 @@ pub struct ProcessSpec {
     #[serde(default)]
     pub gid: u32,
     #[serde(default)]
+    pub additional_gids: Vec<u32>,
+    #[serde(default = "enabled")]
     pub no_new_privileges: bool,
     #[serde(default)]
     pub capabilities: CapabilitiesSpec,
+    #[serde(default)]
+    pub rlimits: Vec<Rlimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apparmor_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selinux_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom_score_adj: Option<i32>,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 fn default_cwd() -> String {
@@ -128,12 +331,22 @@ pub struct LinuxSpec {
     pub gid_mappings: Vec<IdMapping>,
     #[serde(default)]
     pub resources: ResourceLimits,
+    /// Which devices may be used in addition to the usual ones. Of several rules, the last counts.
+    #[serde(default)]
+    pub device_rules: Vec<DeviceRule>,
     #[serde(default)]
     pub cgroups_path: Option<String>,
     #[serde(default)]
     pub masked_paths: Vec<String>,
     #[serde(default)]
     pub readonly_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seccomp: Option<SeccompProfile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sysctl: BTreeMap<String, String>,
+    /// SELinux label for the files of mounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_label: Option<String>,
 }
 
 /// Subset of the OCI Runtime Specification (`config.json`).
@@ -152,11 +365,32 @@ pub struct OciSpec {
     pub linux: LinuxSpec,
     #[serde(default)]
     pub annotations: BTreeMap<String, String>,
+    /// Security settings in a loaded `config.json` that the simulated runtime does not enforce, but
+    /// that container managers also set by themselves. Its containers run without them.
+    #[serde(skip)]
+    pub ignored_settings: Vec<String>,
+    /// Like `ignored_settings`, but only set when someone asked for them. Such containers do not run.
+    #[serde(skip)]
+    pub refused_settings: Vec<String>,
 }
 
 fn default_oci_version() -> String {
     OCI_RUNTIME_VERSION.to_string()
 }
+
+/// What a container's first process has besides its logs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerStdio {
+    /// A terminal of its own instead of separate stdout and stderr.
+    pub terminal: bool,
+    /// An open stdin, which `ContainerRuntime::attach_container` leads to. Otherwise it is empty.
+    pub stdin: bool,
+    /// End stdin with the first client that attached to it, unless it is a terminal.
+    pub stdin_once: bool,
+}
+
+/// The options of the tmpfs at `/dev/shm`, as in containerd and Docker.
+pub const SHM_OPTIONS: &str = "mode=1777,size=65536k";
 
 /// High-level request to create & run a container from a pulled OCI image.
 #[derive(Debug, Clone)]
@@ -169,11 +403,22 @@ pub struct ContainerCreateConfig {
     pub cwd: Option<String>,
     pub hostname: Option<String>,
     pub resources: ResourceLimits,
+    /// Devices of the host to allow. Mounting them is up to `mounts`.
+    pub device_rules: Vec<DeviceRule>,
     pub namespaces: Vec<NamespaceType>,
+    /// Use the PID namespace of this running container instead of a new one.
+    pub pid_namespace_of: Option<String>,
+    /// Join the network namespace pinned at this absolute path, for example a pod's, instead of a
+    /// new one. Without `Network` in `namespaces`, the container stays in the node's.
+    pub network_namespace: Option<PathBuf>,
+    /// The same for the IPC namespace. Whoever sets it also mounts the `/dev/shm` that goes with it.
+    pub ipc_namespace: Option<PathBuf>,
     pub mounts: Vec<MountSpec>,
     pub readonly_rootfs: bool,
     pub rootless: bool,
     pub annotations: BTreeMap<String, String>,
+    pub security: SecurityConfig,
+    pub stdio: ContainerStdio,
 }
 
 impl ContainerCreateConfig {
@@ -192,7 +437,39 @@ impl OciSpec {
     pub fn from_image_and_config(
         cfg: &ContainerCreateConfig,
         merged_rootfs: PathBuf,
-    ) -> Self {
+    ) -> Result<Self, crate::RuntimeError> {
+        let security = &cfg.security;
+        let user = resolve_process_user(cfg, &merged_rootfs)?;
+        let capabilities = CapabilitiesSpec::adjusted(&security.cap_add, &security.cap_drop)?;
+        for limit in &security.rlimits {
+            if !RLIMIT_NAMES.contains(&limit.kind.as_str()) || limit.soft > limit.hard {
+                return Err(crate::RuntimeError::InvalidConfig(format!(
+                    "resource limit {} {}:{}",
+                    limit.kind, limit.soft, limit.hard
+                )));
+            }
+        }
+        let seccomp = match security.seccomp {
+            SeccompConfig::Unconfined => None,
+            SeccompConfig::RuntimeDefault => {
+                Some(SeccompProfile::runtime_default(&capabilities.bounding))
+            }
+            SeccompConfig::Profile(ref profile) => Some(profile.clone()),
+        };
+        let apparmor_profile = match security.apparmor {
+            AppArmorConfig::Unconfined => None,
+            AppArmorConfig::RuntimeDefault => Some(KESTREL_APPARMOR_PROFILE.to_string()),
+            AppArmorConfig::Profile(ref name) => Some(name.clone()),
+        };
+        check_sysctls(&security.sysctls, &cfg.namespaces)?;
+        let paths_or = |paths: &[String], default: &[&str]| -> Vec<String> {
+            if paths.is_empty() {
+                default.iter().copied().map(String::from).collect()
+            } else {
+                paths.to_vec()
+            }
+        };
+
         let mut env = cfg.image.config.env.clone().unwrap_or_default();
         for item in &cfg.env {
             if let Some((k, _)) = item.split_once('=') {
@@ -201,7 +478,12 @@ impl OciSpec {
             env.push(item.clone());
         }
         if !env.iter().any(|e| e.starts_with("PATH=")) {
-            env.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string());
+            env.push(
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+            );
+        }
+        if cfg.stdio.terminal && !env.iter().any(|e| e.starts_with("TERM=")) {
+            env.push("TERM=xterm".to_string());
         }
 
         let args = resolve_command(
@@ -223,6 +505,27 @@ impl OciSpec {
             .copied()
             .map(LinuxNamespace::new)
             .collect();
+        for (ns_type, path) in [
+            (NamespaceType::Network, &cfg.network_namespace),
+            (NamespaceType::Ipc, &cfg.ipc_namespace),
+        ] {
+            let Some(path) = path else {
+                continue;
+            };
+            // The simulated runtime also gets paths of Windows here.
+            let path = path
+                .to_str()
+                .filter(|p| p.starts_with('/') || path.is_absolute())
+                .ok_or_else(|| {
+                    crate::RuntimeError::InvalidConfig(format!(
+                        "invalid namespace path '{}'",
+                        path.display()
+                    ))
+                })?;
+            for ns in ns_list.iter_mut().filter(|ns| ns.ns_type == ns_type) {
+                ns.path = Some(path.to_string());
+            }
+        }
 
         let (uid_mappings, gid_mappings) = if cfg.rootless {
             if !ns_list.iter().any(|n| n.ns_type == NamespaceType::User) {
@@ -249,18 +552,23 @@ impl OciSpec {
             .clone()
             .unwrap_or_else(|| cfg.id.chars().take(12).collect());
 
-        Self {
+        Ok(Self {
             oci_version: OCI_RUNTIME_VERSION.to_string(),
             hostname,
             process: ProcessSpec {
-                terminal: false,
+                terminal: cfg.stdio.terminal,
                 args,
                 env,
                 cwd,
-                uid: 0,
-                gid: 0,
-                no_new_privileges: true,
-                capabilities: CapabilitiesSpec::default_minimal(),
+                uid: user.uid,
+                gid: user.gid,
+                additional_gids: user.groups,
+                no_new_privileges: !security.allow_new_privileges,
+                capabilities,
+                rlimits: security.rlimits.clone(),
+                apparmor_profile,
+                selinux_label: None,
+                oom_score_adj: security.oom_score_adj,
             },
             root: RootSpec {
                 path: merged_rootfs,
@@ -272,12 +580,28 @@ impl OciSpec {
                 uid_mappings,
                 gid_mappings,
                 resources: cfg.resources.clone(),
-                cgroups_path: Some(format!("kestrel.slice/{}", cfg.id)),
-                masked_paths: Vec::new(),
-                readonly_paths: Vec::new(),
+                device_rules: cfg.device_rules.clone(),
+                cgroups_path: Some(
+                    match cfg
+                        .annotations
+                        .get("io.kubernetes.cri.cgroup-parent")
+                        .map(|s| s.trim().trim_matches('/'))
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(parent) => format!("{parent}/{}", cfg.id),
+                        None => format!("kestrel.slice/{}", cfg.id),
+                    },
+                ),
+                masked_paths: paths_or(&security.masked_paths, &DEFAULT_MASKED_PATHS),
+                readonly_paths: paths_or(&security.readonly_paths, &DEFAULT_READONLY_PATHS),
+                seccomp,
+                sysctl: security.sysctls.clone(),
+                mount_label: None,
             },
             annotations: cfg.annotations.clone(),
-        }
+            ignored_settings: Vec::new(),
+            refused_settings: Vec::new(),
+        })
     }
 
     /// Parse a standard OCI Runtime Spec (`config.json`) produced by `containerd`, `CRI-O`,
@@ -285,7 +609,10 @@ impl OciSpec {
     pub fn from_oci_json(raw: &str) -> Result<Self, crate::RuntimeError> {
         let parsed: RawOciConfig = serde_json::from_str(raw)?;
         let process = convert_raw_process(parsed.process);
-        let resources = convert_raw_resources(parsed.linux.resources);
+        let mut device_rules = convert_raw_device_rules(parsed.linux.resources.as_ref())?;
+        device_rules.extend(parsed.linux.device_rules);
+        let resources = convert_raw_resources(parsed.linux.resources)?;
+        let (ignored_settings, refused_settings) = unsupported_settings(raw)?;
         Ok(Self {
             oci_version: parsed.oci_version,
             hostname: parsed.hostname,
@@ -297,27 +624,254 @@ impl OciSpec {
                 uid_mappings: parsed.linux.uid_mappings,
                 gid_mappings: parsed.linux.gid_mappings,
                 resources,
+                device_rules,
                 cgroups_path: parsed.linux.cgroups_path,
                 masked_paths: parsed.linux.masked_paths,
                 readonly_paths: parsed.linux.readonly_paths,
+                seccomp: parsed.linux.seccomp,
+                sysctl: parsed.linux.sysctl.unwrap_or_default(),
+                mount_label: parsed.linux.mount_label,
             },
             annotations: parsed.annotations,
+            ignored_settings,
+            refused_settings,
         })
+    }
+
+    /// For a runtime that enforces nothing: fail if `config.json` asks for a security setting, and
+    /// warn about those that may only be a container manager's defaults.
+    pub(crate) fn check_security_settings(&self, id: &str) -> Result<(), crate::RuntimeError> {
+        if !self.refused_settings.is_empty() {
+            return Err(crate::RuntimeError::InvalidConfig(format!(
+                "the simulated runtime does not enforce these requested security settings: {}",
+                self.refused_settings.join(", ")
+            )));
+        }
+        if !self.ignored_settings.is_empty() {
+            tracing::warn!(
+                container = %id,
+                "running WITHOUT these requested security settings, which the simulated runtime does not enforce: {}",
+                self.ignored_settings.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Use the PID namespace of process `pid` instead of a new one or the node's.
+    pub(crate) fn join_pid_namespace(&mut self, pid: u32) {
+        let namespaces = &mut self.linux.namespaces;
+        namespaces.retain(|ns| ns.ns_type != NamespaceType::Pid);
+        namespaces.push(LinuxNamespace {
+            ns_type: NamespaceType::Pid,
+            path: Some(format!("/proc/{pid}/ns/pid")),
+        });
     }
 
     /// Load `<bundle>/config.json` and resolve relative `root.path` against `bundle`.
     pub fn load_from_bundle(bundle: &std::path::Path) -> Result<Self, crate::RuntimeError> {
         let config_path = bundle.join("config.json");
-        let raw = std::fs::read_to_string(&config_path).map_err(|source| crate::RuntimeError::Io {
-            path: config_path.display().to_string(),
-            source,
-        })?;
+        let raw =
+            std::fs::read_to_string(&config_path).map_err(|source| crate::RuntimeError::Io {
+                path: config_path.display().to_string(),
+                source,
+            })?;
         let mut spec = Self::from_oci_json(&raw)?;
         if spec.root.path.is_relative() {
             spec.root.path = bundle.join(&spec.root.path);
         }
         Ok(spec)
     }
+}
+
+/// The identity of the container's process: the requested user, or else the image's `USER`.
+fn resolve_process_user(
+    cfg: &ContainerCreateConfig,
+    rootfs: &Path,
+) -> Result<UserIds, crate::RuntimeError> {
+    let security = &cfg.security;
+    let image_user = cfg.image.config.user.as_deref().filter(|u| !u.is_empty());
+    let mut ids = match security.user.as_deref().or(image_user) {
+        Some(user) => resolve_user(rootfs, user)?,
+        None => UserIds::default(),
+    };
+    if security.ignore_image_groups {
+        ids.groups.clear();
+    }
+    for gid in &security.supplemental_groups {
+        if !ids.groups.contains(gid) {
+            ids.groups.push(*gid);
+        }
+    }
+
+    // A rootless container maps only ID 0, to the user running it.
+    if cfg.rootless && ids != UserIds::default() {
+        if security.user.is_some() || !security.supplemental_groups.is_empty() {
+            return Err(crate::RuntimeError::InvalidConfig(
+                "a rootless container can only run as user and group 0".to_string(),
+            ));
+        }
+        tracing::warn!(
+            container = %cfg.id,
+            "rootless container runs as its user 0 instead of the image's user {}",
+            image_user.unwrap_or_default()
+        );
+        ids = UserIds::default();
+    }
+    Ok(ids)
+}
+
+/// AppArmor profiles that containerd, Docker, CRI-O and Podman give every container on hosts with
+/// AppArmor. Podman's ends in its version.
+const DEFAULT_APPARMOR_PROFILES: [&str; 5] = [
+    KESTREL_APPARMOR_PROFILE,
+    "cri-containerd.apparmor.d",
+    "docker-default",
+    "crio-default",
+    "containers-default-",
+];
+
+/// The profile in `deploy/apparmor-kestrel-default`, for containers that ask for the default.
+pub const KESTREL_APPARMOR_PROFILE: &str = "kestrel-default";
+
+/// Whether container managers use this profile without being asked.
+pub(crate) fn is_default_apparmor_profile(profile: &str) -> bool {
+    DEFAULT_APPARMOR_PROFILES
+        .iter()
+        .any(|name| profile == *name || (name.ends_with('-') && profile.starts_with(name)))
+}
+
+/// Sysctls that containerd and Docker set by themselves to loosen restrictions.
+const DEFAULT_SYSCTLS: [(&str, &str); 2] = [
+    ("net.ipv4.ip_unprivileged_port_start", "0"),
+    ("net.ipv4.ping_group_range", "0 2147483647"),
+];
+
+/// Whether container managers set this without being asked.
+pub(crate) fn is_default_sysctl(name: &str, value: &str) -> bool {
+    DEFAULT_SYSCTLS.contains(&(name, value))
+}
+
+/// Split the name of a sysctl. As in `sysctl.d`, the first separator, `.` or `/`, separates, and
+/// the other one stands for a `.` inside a part: `net.ipv4.conf.eth0/1.forwarding`.
+fn sysctl_parts(name: &str) -> Result<Vec<String>, crate::RuntimeError> {
+    let separator = name.chars().find(|c| matches!(c, '.' | '/')).unwrap_or('.');
+    let parts: Vec<String> = name
+        .split(separator)
+        .map(|part| {
+            if separator == '.' {
+                part.replace('/', ".")
+            } else {
+                part.to_string()
+            }
+        })
+        .collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty() || p == "." || p == "..") {
+        return Err(crate::RuntimeError::InvalidConfig(format!(
+            "invalid sysctl name '{name}'"
+        )));
+    }
+    Ok(parts)
+}
+
+/// The file that holds a sysctl.
+#[cfg(target_os = "linux")]
+pub(crate) fn sysctl_path(name: &str) -> Result<PathBuf, crate::RuntimeError> {
+    let mut path = PathBuf::from("/proc/sys");
+    path.extend(sysctl_parts(name)?);
+    Ok(path)
+}
+
+/// Fail unless every one of `sysctls` belongs to one of the container's `own` namespaces. All
+/// others would change the whole node.
+pub fn check_sysctls<'a>(
+    sysctls: impl IntoIterator<Item = (&'a String, &'a String)>,
+    own: &[NamespaceType],
+) -> Result<(), crate::RuntimeError> {
+    const IPC: [&str; 8] = [
+        "msgmax",
+        "msgmnb",
+        "msgmni",
+        "sem",
+        "shmall",
+        "shmmax",
+        "shmmni",
+        "shm_rmid_forced",
+    ];
+    for (name, _) in sysctls {
+        let parts = sysctl_parts(name)?;
+        let namespace = match (parts[0].as_str(), parts[1].as_str(), parts.len()) {
+            ("net", ..) => NamespaceType::Network,
+            ("fs", "mqueue", 3) => NamespaceType::Ipc,
+            ("kernel", setting, 2) if IPC.contains(&setting) => NamespaceType::Ipc,
+            ("kernel", "domainname", 2) => NamespaceType::Uts,
+            _ => {
+                return Err(crate::RuntimeError::InvalidConfig(format!(
+                    "sysctl '{name}' cannot be set for one container"
+                )));
+            }
+        };
+        if !own.contains(&namespace) {
+            return Err(crate::RuntimeError::InvalidConfig(format!(
+                "sysctl '{name}' needs a {namespace:?} namespace of the container's own"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Name the security settings in `config.json` that the simulated runtime does not enforce: first those to warn about,
+/// then those to refuse because no container manager sets them unasked.
+fn unsupported_settings(raw: &str) -> Result<(Vec<String>, Vec<String>), crate::RuntimeError> {
+    let config: serde_json::Value = serde_json::from_str(raw)?;
+    // containerd puts a seccomp profile on every pod's pause container, and SELinux labels on all
+    // containers where SELinux is enabled, so neither shows what the workload asked for.
+    let mut ignored = vec![
+        "/linux/seccomp",
+        "/linux/mountLabel",
+        "/process/selinuxLabel",
+        "/process/capabilities/ambient",
+    ];
+    let is_set = |value: &serde_json::Value| match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
+        _ => true,
+    };
+    ignored.retain(|pointer| config.pointer(pointer).is_some_and(is_set));
+    let mut ignored: Vec<String> = ignored
+        .into_iter()
+        .map(|pointer| pointer[1..].replace('/', "."))
+        .collect();
+    let mut refused = Vec::new();
+
+    let profile = config
+        .pointer("/process/apparmorProfile")
+        .and_then(|p| p.as_str());
+    if let Some(profile) = profile.filter(|p| !p.is_empty() && *p != "unconfined") {
+        let is_default = is_default_apparmor_profile(profile);
+        let list = if is_default {
+            &mut ignored
+        } else {
+            &mut refused
+        };
+        list.push("process.apparmorProfile".to_string());
+    }
+    for (name, value) in config
+        .pointer("/linux/sysctl")
+        .and_then(|s| s.as_object())
+        .into_iter()
+        .flatten()
+    {
+        let is_default = value.as_str().is_some_and(|v| is_default_sysctl(name, v));
+        let list = if is_default {
+            &mut ignored
+        } else {
+            &mut refused
+        };
+        list.push(format!("linux.sysctl.{name}"));
+    }
+    Ok((ignored, refused))
 }
 
 /// Convert OCI `cpu.shares` (2..=262144) to cgroup v2 `cpu.weight` (1..=10000).
@@ -341,6 +895,7 @@ pub fn load_process_json(path: &std::path::Path) -> Result<crate::ExecSpec, crat
     Ok(crate::ExecSpec {
         args: proc_cfg.args,
         env: proc_cfg.env,
+        clean_env: true,
         cwd: if proc_cfg.cwd.is_empty() {
             None
         } else {
@@ -348,7 +903,13 @@ pub fn load_process_json(path: &std::path::Path) -> Result<crate::ExecSpec, crat
         },
         uid: Some(uid),
         gid: Some(gid),
+        additional_gids: proc_cfg.user.map(|u| u.additional_gids),
+        apparmor_profile: proc_cfg.apparmor_profile.filter(|p| !p.is_empty()),
+        selinux_label: proc_cfg.selinux_label.filter(|l| !l.is_empty()),
+        capabilities: proc_cfg.capabilities.map(|c| c.bounding),
+        no_new_privileges: proc_cfg.no_new_privileges == Some(true),
         terminal: proc_cfg.terminal,
+        timeout: None,
     })
 }
 
@@ -376,6 +937,8 @@ struct RawProcessUser {
     uid: u32,
     #[serde(default)]
     gid: u32,
+    #[serde(default)]
+    additional_gids: Vec<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -396,9 +959,19 @@ struct RawProcessSpec {
     #[serde(default)]
     gid: u32,
     #[serde(default)]
-    no_new_privileges: bool,
+    additional_gids: Vec<u32>,
     #[serde(default)]
-    capabilities: CapabilitiesSpec,
+    no_new_privileges: Option<bool>,
+    #[serde(default)]
+    capabilities: Option<CapabilitiesSpec>,
+    #[serde(default)]
+    rlimits: Vec<Rlimit>,
+    #[serde(default)]
+    apparmor_profile: Option<String>,
+    #[serde(default)]
+    oom_score_adj: Option<i32>,
+    #[serde(default)]
+    selinux_label: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -412,12 +985,21 @@ struct RawLinuxSpec {
     gid_mappings: Vec<IdMapping>,
     #[serde(default)]
     resources: Option<serde_json::Value>,
+    /// Where Kestrel itself writes them.
+    #[serde(default)]
+    device_rules: Vec<DeviceRule>,
     #[serde(default)]
     cgroups_path: Option<String>,
     #[serde(default)]
     masked_paths: Vec<String>,
     #[serde(default)]
     readonly_paths: Vec<String>,
+    #[serde(default)]
+    seccomp: Option<SeccompProfile>,
+    #[serde(default)]
+    sysctl: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    mount_label: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -476,14 +1058,74 @@ fn convert_raw_process(raw: RawProcessSpec) -> ProcessSpec {
         },
         uid,
         gid,
-        no_new_privileges: raw.no_new_privileges,
-        capabilities: raw.capabilities,
+        additional_gids: raw.user.map_or(raw.additional_gids, |u| u.additional_gids),
+        // Container managers leave out `false`, so that only says that nobody asked.
+        no_new_privileges: raw.no_new_privileges.unwrap_or(true),
+        capabilities: raw.capabilities.unwrap_or_default(),
+        rlimits: raw.rlimits,
+        apparmor_profile: raw.apparmor_profile,
+        selinux_label: raw.selinux_label,
+        oom_score_adj: raw.oom_score_adj,
     }
 }
 
-fn convert_raw_resources(val: Option<serde_json::Value>) -> ResourceLimits {
+#[derive(Debug, Deserialize)]
+struct RawDeviceRule {
+    allow: bool,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    major: Option<i64>,
+    #[serde(default)]
+    minor: Option<i64>,
+    #[serde(default)]
+    access: Option<String>,
+}
+
+/// Read `linux.resources.devices`.
+fn convert_raw_device_rules(
+    resources: Option<&serde_json::Value>,
+) -> Result<Vec<DeviceRule>, crate::RuntimeError> {
+    let devices = resources
+        .and_then(|r| r.get("devices"))
+        .filter(|d| !d.is_null());
+    let Some(devices) = devices else {
+        return Ok(Vec::new());
+    };
+    let convert = |raw: RawDeviceRule| {
+        let invalid = || crate::RuntimeError::InvalidConfig(format!("device rule {raw:?}"));
+        // As in cgroup v1, -1 stands for any number.
+        let number = |number: Option<i64>| match number {
+            None | Some(-1) => Ok(None),
+            Some(number) => u32::try_from(number).map(Some).map_err(|_| invalid()),
+        };
+        let kind = match raw.kind.as_deref() {
+            None | Some("" | "a") => None,
+            Some("b") => Some(DeviceKind::Block),
+            Some("c" | "u") => Some(DeviceKind::Char),
+            Some(_) => return Err(invalid()),
+        };
+        let access = match raw.access.as_deref() {
+            None | Some("") => DeviceAccess::ALL,
+            Some(letters) => DeviceAccess::parse(letters).ok_or_else(invalid)?,
+        };
+        Ok(DeviceRule {
+            allow: raw.allow,
+            kind,
+            major: number(raw.major)?,
+            minor: number(raw.minor)?,
+            access,
+        })
+    };
+    let raw: Vec<RawDeviceRule> = serde_json::from_value(devices.clone())?;
+    raw.into_iter().map(convert).collect()
+}
+
+fn convert_raw_resources(
+    val: Option<serde_json::Value>,
+) -> Result<ResourceLimits, crate::RuntimeError> {
     let Some(val) = val else {
-        return ResourceLimits::default();
+        return Ok(ResourceLimits::default());
     };
 
     // Detect Kestrel's snake_case ResourceLimits format vs standard OCI format.
@@ -494,14 +1136,14 @@ fn convert_raw_resources(val: Option<serde_json::Value>) -> ResourceLimits {
             || obj.contains_key("pids_max")
         {
             if let Ok(limits) = serde_json::from_value::<ResourceLimits>(val) {
-                return limits;
+                return Ok(limits);
             }
-            return ResourceLimits::default();
+            return Ok(ResourceLimits::default());
         }
     }
 
     let Ok(oci) = serde_json::from_value::<RawOciResources>(val) else {
-        return ResourceLimits::default();
+        return Ok(ResourceLimits::default());
     };
 
     let mut limits = ResourceLimits::default();
@@ -512,7 +1154,9 @@ fn convert_raw_resources(val: Option<serde_json::Value>) -> ResourceLimits {
             }
         }
         if let Some(quota) = cpu.quota {
-            if quota > 0 {
+            if quota == -1 {
+                limits.cpu_quota_us = Some(u64::MAX);
+            } else if quota > 0 {
                 limits.cpu_quota_us = Some(quota as u64);
             }
         }
@@ -523,23 +1167,23 @@ fn convert_raw_resources(val: Option<serde_json::Value>) -> ResourceLimits {
         }
     }
     if let Some(mem) = oci.memory {
-        if let Some(limit) = mem.limit {
-            if limit > 0 {
-                limits.memory_max_bytes = Some(limit as u64);
-            }
+        let mem_limit = mem.limit.unwrap_or(0);
+        if mem_limit == -1 {
+            limits.memory_max_bytes = Some(u64::MAX);
+        } else if mem_limit > 0 {
+            limits.memory_max_bytes = Some(mem_limit as u64);
         }
-        if let Some(swap) = mem.swap {
-            if swap > 0 {
-                limits.memory_swap_max_bytes = Some(swap as u64);
-            }
-        }
+        let swap_total = mem.swap.unwrap_or(0);
+        limits.memory_swap_max_bytes = kestrel_cgroups::swap_max_from_total(swap_total, mem_limit)?;
     }
     if let Some(pids) = oci.pids {
         if let Some(limit) = pids.limit {
-            if limit > 0 {
+            if limit == -1 {
+                limits.pids_max = Some(u64::MAX);
+            } else if limit > 0 {
                 limits.pids_max = Some(limit as u64);
             }
         }
     }
-    limits
+    Ok(limits)
 }

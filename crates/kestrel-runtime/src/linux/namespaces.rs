@@ -1,8 +1,13 @@
 use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::linux::syscall;
-use crate::spec::{IdMapping, LinuxNamespace, NamespaceType};
+use crate::spec::{
+    IdMapping, LinuxNamespace, NamespaceType, ProcessSpec, CAPABILITY_NAMES, RLIMIT_NAMES,
+};
 use crate::RuntimeError;
 
 /// Convert a single OCI `NamespaceType` to its Linux `CLONE_NEW*` flag.
@@ -68,7 +73,8 @@ pub fn join_existing_namespaces(namespaces: &[LinuxNamespace]) -> Result<(), Run
 
 /// Enter all namespaces of a running container process (used by `exec_in_container`).
 /// Returns `true` if a new PID namespace was entered (caller should fork a child to take effect).
-pub fn enter_process_namespaces(pid: u32) -> Result<bool, RuntimeError> {
+/// Fails if `pid` is no longer the process that started at `start_time`.
+pub fn enter_process_namespaces(pid: u32, start_time: Option<u64>) -> Result<bool, RuntimeError> {
     let entries = [
         ("user", libc::CLONE_NEWUSER),
         ("ipc", libc::CLONE_NEWIPC),
@@ -79,9 +85,12 @@ pub fn enter_process_namespaces(pid: u32) -> Result<bool, RuntimeError> {
         ("mnt", libc::CLONE_NEWNS),
     ];
 
-    let mut entered_pid = false;
+    let mut namespaces = Vec::new();
     for (name, flag) in entries {
-        let target_path = Path::new("/proc").join(pid.to_string()).join("ns").join(name);
+        let target_path = Path::new("/proc")
+            .join(pid.to_string())
+            .join("ns")
+            .join(name);
         let self_path = Path::new("/proc/self/ns").join(name);
         if !target_path.exists() {
             continue;
@@ -91,10 +100,22 @@ pub fn enter_process_namespaces(pid: u32) -> Result<bool, RuntimeError> {
         if target_link.is_some() && target_link == self_link {
             continue;
         }
-        let fd = syscall::open_rdonly_cloexec(&target_path)?;
-        let res = syscall::setns(fd, flag);
-        syscall::close_fd(fd);
-        if let Err(err) = res {
+        let file = fs::File::open(&target_path).map_err(|source| RuntimeError::Io {
+            path: target_path.display().to_string(),
+            source,
+        })?;
+        namespaces.push((name, flag, file));
+    }
+    // If it is still the same process now, it was when the files above were opened.
+    if !syscall::is_same_process(pid, start_time) {
+        return Err(RuntimeError::InvalidState(format!(
+            "process {pid} of the container has exited"
+        )));
+    }
+
+    let mut entered_pid = false;
+    for (name, flag, file) in namespaces {
+        if let Err(err) = syscall::setns(file.as_raw_fd(), flag) {
             // Skip user namespace EPERM/EINVAL when already unprivileged or same ns.
             if name == "user" || name == "cgroup" {
                 continue;
@@ -106,6 +127,48 @@ pub fn enter_process_namespaces(pid: u32) -> Result<bool, RuntimeError> {
         }
     }
     Ok(entered_pid)
+}
+
+/// Connect to `port` on the loopback interface of the network namespace of process `pid`.
+/// Refuses when that is the caller's own namespace, whose services belong to the node.
+pub fn connect_in_network_namespace(pid: u32, port: u16) -> Result<TcpStream, RuntimeError> {
+    // Only the calling thread changes namespace, so use one that ends here.
+    let connect = move || -> Result<TcpStream, RuntimeError> {
+        let target = Path::new("/proc").join(pid.to_string()).join("ns/net");
+        let target_ns = fs::File::open(&target).map_err(|source| RuntimeError::Io {
+            path: target.display().to_string(),
+            source,
+        })?;
+        let identity = |meta: std::io::Result<fs::Metadata>| {
+            meta.map(|m| (m.dev(), m.ino()))
+                .map_err(|source| RuntimeError::Io {
+                    path: target.display().to_string(),
+                    source,
+                })
+        };
+        let own = identity(fs::metadata("/proc/thread-self/ns/net"))?;
+        if identity(target_ns.metadata())? == own {
+            return Err(RuntimeError::PortForward(
+                "the container shares the node's network".to_string(),
+            ));
+        }
+        syscall::setns(target_ns.as_raw_fd(), libc::CLONE_NEWNET)?;
+        let addrs = [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        ];
+        TcpStream::connect(&addrs[..])
+            .map_err(|err| RuntimeError::PortForward(format!("port {port}: {err}")))
+    };
+    std::thread::spawn(connect)
+        .join()
+        .unwrap_or_else(|_| Err(RuntimeError::PortForward("connecting failed".to_string())))
+}
+
+/// Whether this process is in the user namespace that the system started with.
+pub fn in_initial_user_namespace() -> bool {
+    let maps = std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+    maps.split_whitespace().eq(["0", "0", "4294967295"])
 }
 
 /// Write rootless `setgroups`, `uid_map`, and `gid_map` for a process in a new user namespace.
@@ -151,41 +214,49 @@ fn format_id_map(maps: &[IdMapping]) -> String {
         .join("")
 }
 
-/// Drop all Linux capabilities not present in `allowed` and enable `PR_SET_NO_NEW_PRIVS`.
+/// Take on the user, groups and capabilities of `process`. Both the container's init and
+/// processes started by `exec` go through this just before `execve`.
+///
+/// `confine` installs the seccomp filter as late as possible, as that need not allow what the runtime
+/// does. With `no_new_privs`, that is at the very end. Without, it takes `CAP_SYS_ADMIN`, which goes
+/// with the user, so the filter must then allow `setresuid`. Runc has the same restriction.
+pub fn apply_process_credentials(
+    process: &ProcessSpec,
+    confine: impl FnOnce() -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
+    // Raising a hard limit needs a capability that may be dropped next.
+    for limit in &process.rlimits {
+        let number = RLIMIT_NAMES
+            .iter()
+            .position(|name| *name == limit.kind)
+            .ok_or_else(|| RuntimeError::InvalidConfig(format!("unknown limit {}", limit.kind)))?;
+        syscall::setrlimit(number, limit.soft, limit.hard)?;
+    }
+    drop_capabilities(&process.capabilities.bounding)?;
+    syscall::setgroups(&process.additional_gids)?;
+    syscall::setresgid(process.gid)?;
+    if process.no_new_privileges {
+        syscall::set_no_new_privs()?;
+        syscall::setresuid(process.uid)?;
+        confine()
+    } else {
+        confine()?;
+        syscall::setresuid(process.uid)
+    }
+}
+
+/// Drop all Linux capabilities not present in `allowed`.
+///
+/// The bounding set limits what `execve` grants, except for inheritable and ambient
+/// capabilities, so those are cleared.
 pub fn drop_capabilities(allowed: &[String]) -> Result<(), RuntimeError> {
-    for cap in 0..=40 {
-        let cap_name = cap_number_to_name(cap);
-        if let Some(name) = cap_name {
-            if allowed.iter().any(|a| a == name) {
-                continue;
-            }
+    // Numbers beyond the running kernel's last capability are ignored.
+    for cap in 0..64 {
+        let name = CAPABILITY_NAMES.get(cap as usize);
+        if name.is_some_and(|name| allowed.iter().any(|a| a == name)) {
+            continue;
         }
         syscall::drop_bounding_cap(cap)?;
     }
-    syscall::set_no_new_privs()?;
-    Ok(())
-}
-
-fn cap_number_to_name(cap: libc::c_int) -> Option<&'static str> {
-    match cap {
-        0 => Some("CAP_CHOWN"),
-        1 => Some("CAP_DAC_OVERRIDE"),
-        2 => Some("CAP_DAC_READ_SEARCH"),
-        3 => Some("CAP_FOWNER"),
-        4 => Some("CAP_FSETID"),
-        5 => Some("CAP_KILL"),
-        6 => Some("CAP_SETGID"),
-        7 => Some("CAP_SETUID"),
-        8 => Some("CAP_SETPCAP"),
-        10 => Some("CAP_NET_BIND_SERVICE"),
-        12 => Some("CAP_NET_ADMIN"),
-        13 => Some("CAP_NET_RAW"),
-        18 => Some("CAP_SYS_CHROOT"),
-        19 => Some("CAP_SYS_PTRACE"),
-        21 => Some("CAP_SYS_ADMIN"),
-        23 => Some("CAP_SYS_NICE"),
-        27 => Some("CAP_MKNOD"),
-        29 => Some("CAP_AUDIT_WRITE"),
-        _ => None,
-    }
+    syscall::clear_inheritable_caps()
 }

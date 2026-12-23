@@ -1,6 +1,8 @@
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::str::FromStr;
 
+use crate::spec::StoredImageMetadata;
 use crate::OciError;
 
 pub const DEFAULT_REGISTRY: &str = "registry-1.docker.io";
@@ -29,6 +31,11 @@ impl fmt::Display for Reference {
     }
 }
 
+/// `ImageRef::sanitize_key` of the reference that is written as `reference`.
+pub(crate) fn key_of(reference: &str) -> String {
+    hex::encode(Sha256::digest(reference))
+}
+
 /// Canonicalized OCI image reference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImageRef {
@@ -38,8 +45,15 @@ pub struct ImageRef {
 }
 
 impl ImageRef {
-    /// Filesystem-safe key for storing image metadata in `refs/`.
+    /// Filesystem-safe key for storing image metadata in `refs/`. No two references share one, also
+    /// where names are not case-sensitive, and it is never too long for a name.
     pub fn sanitize_key(&self) -> String {
+        key_of(&self.to_string())
+    }
+
+    /// The key that the first version used, and the only one it finds. Others may have the same, such
+    /// as `a/b:v1` and `a_b:v1`.
+    pub(crate) fn plain_key(&self) -> String {
         let raw = self.to_string();
         raw.chars()
             .map(|c| {
@@ -52,12 +66,17 @@ impl ImageRef {
             .collect()
     }
 
+    /// The name without tag or digest, as other tools write it.
+    pub fn name(&self) -> String {
+        let registry = match self.registry.as_str() {
+            DEFAULT_REGISTRY => "docker.io",
+            other => other,
+        };
+        format!("{registry}/{}", self.repository)
+    }
+
     pub fn is_localhost(&self) -> bool {
-        let host = self
-            .registry
-            .split(':')
-            .next()
-            .unwrap_or(&self.registry);
+        let host = self.registry.split(':').next().unwrap_or(&self.registry);
         matches!(host, "localhost" | "127.0.0.1" | "::1")
     }
 }
@@ -95,7 +114,8 @@ impl FromStr for ImageRef {
         };
 
         // Split optional :tag only on the final path segment so registry ports like localhost:5000 work.
-        let (name_part, tag_opt) = if digest_opt.is_none() {
+        // Next to a digest, the tag only informs the reader.
+        let (name_part, tag_opt) = {
             let last_slash = name_and_tag.rfind('/');
             let last_colon = name_and_tag.rfind(':');
             match (last_colon, last_slash) {
@@ -123,8 +143,6 @@ impl FromStr for ImageRef {
                 }
                 _ => (name_and_tag, None),
             }
-        } else {
-            (name_and_tag, None)
         };
 
         if name_part.is_empty() {
@@ -172,5 +190,54 @@ impl FromStr for ImageRef {
             repository,
             reference,
         })
+    }
+}
+
+/// What a client calls an image that may be in the store: a reference or an ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageName {
+    /// The manifest digest.
+    Id(String),
+    Ref(ImageRef),
+}
+
+impl ImageName {
+    pub fn matches(&self, image: &StoredImageMetadata) -> bool {
+        let wanted = match self {
+            Self::Id(id) => return image.manifest_digest.eq_ignore_ascii_case(id),
+            Self::Ref(wanted) => wanted,
+        };
+        let Ok(stored) = image.reference.parse::<ImageRef>() else {
+            return false;
+        };
+        // An image pulled by its tag can be asked for by its digest.
+        let has_digest =
+            matches!(&wanted.reference, Reference::Digest(d) if *d == image.manifest_digest);
+        stored == *wanted
+            || (has_digest
+                && stored.registry == wanted.registry
+                && stored.repository == wanted.repository)
+    }
+}
+
+impl fmt::Display for ImageName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Id(id) => f.write_str(id),
+            Self::Ref(image_ref) => image_ref.fmt(f),
+        }
+    }
+}
+
+impl FromStr for ImageName {
+    type Err = OciError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        // No repository has a name like an ID without `sha256:`.
+        let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Self::Id(format!("sha256:{}", hex.to_ascii_lowercase())));
+        }
+        raw.parse().map(Self::Ref)
     }
 }

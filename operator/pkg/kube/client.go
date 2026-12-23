@@ -190,7 +190,11 @@ func (c *Client) DeleteWorkload(ctx context.Context, namespace, name string) err
 }
 
 func (c *Client) PatchStatus(ctx context.Context, namespace, name string, status *v1alpha1.MicroWorkloadStatus) (*v1alpha1.MicroWorkload, error) {
-	payload := map[string]any{"status": status}
+	// A merge patch keeps what it leaves out, so an empty container list must be spelled out.
+	payload := map[string]any{"status": struct {
+		*v1alpha1.MicroWorkloadStatus
+		Containers []v1alpha1.ContainerInstanceStatus `json:"containers"`
+	}{status, status.Containers}}
 	req, err := c.newRequest(ctx, http.MethodPatch, c.itemURL(namespace, name)+"/status", payload)
 	if err != nil {
 		return nil, err
