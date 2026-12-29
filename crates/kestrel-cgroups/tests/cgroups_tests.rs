@@ -3,6 +3,7 @@ use kestrel_cgroups::{
     IoDeviceLimit, ResourceLimits, DEFAULT_CPU_PERIOD_US,
 };
 use std::fs;
+use std::path::PathBuf;
 use tempfile::TempDir;
 
 #[test]
@@ -44,6 +45,63 @@ fn rejects_path_traversal_container_ids() {
     assert!(mgr.container_path("..").is_err());
     assert!(mgr.container_path("").is_err());
     assert!(mgr.container_path("web-01_test.v1").is_ok());
+}
+
+#[test]
+fn applies_block_io_settings() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let mgr = CgroupManager::with_root(tmp.path(), "kestrel.slice");
+    let device = |minor, wbps| IoDeviceLimit {
+        major: 8,
+        minor,
+        rbps: None,
+        wbps: Some(wbps),
+        riops: None,
+        wiops: None,
+    };
+    let limits = |weight| ResourceLimits {
+        io_limits: vec![device(0, 1000), device(16, u64::MAX)],
+        io_weight: Some(weight),
+        ..ResourceLimits::default()
+    };
+    let dir = mgr.create("ctr-1", &limits(500))?;
+    assert_eq!(
+        fs::read_to_string(dir.join("io.max"))?,
+        "8:0 wbps=1000\n8:16 wbps=max\n"
+    );
+    assert_eq!(fs::read_to_string(dir.join("io.weight"))?, "4950\n");
+    for (weight, want) in [(10, "1\n"), (1000, "10000\n")] {
+        mgr.apply_limits(&dir, &limits(weight))?;
+        assert_eq!(fs::read_to_string(dir.join("io.weight"))?, want);
+    }
+    // Where the BFQ scheduler is available.
+    fs::write(dir.join("io.bfq.weight"), "default 100\n")?;
+    mgr.apply_limits(&dir, &limits(500))?;
+    assert_eq!(fs::read_to_string(dir.join("io.bfq.weight"))?, "500\n");
+    assert!(limits(9).validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn finds_the_cgroup_that_a_process_has_moved_to() {
+    let mgr = CgroupManager::with_root("/sys/fs/cgroup", "kestrel.slice");
+    let dir = PathBuf::from("/sys/fs/cgroup/kestrel.slice/c1");
+    let of = |text: &str| mgr.cgroup_within(&dir, text);
+    assert_eq!(of("0::/kestrel.slice/c1\n"), Some(dir.clone()));
+    assert_eq!(
+        of("1:name=systemd:/x\n0::/kestrel.slice/c1/init.scope\n"),
+        Some(dir.join("init.scope"))
+    );
+    for other in [
+        "0::/kestrel.slice/c10",
+        "0::/kestrel.slice",
+        "0::/kestrel.slice/c1/../c2",
+        "0::/../kestrel.slice/c1",
+        "0::/",
+        "",
+    ] {
+        assert_eq!(of(other), None, "{other}");
+    }
 }
 
 #[test]

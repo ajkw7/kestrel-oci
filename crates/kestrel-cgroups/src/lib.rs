@@ -6,8 +6,8 @@ pub mod quantity;
 pub mod stats;
 
 pub use devices::{
-    default_device_rules, device_program, rules_for_host_device, DeviceAccess, DeviceKind,
-    DeviceRule, Instruction,
+    allows_all_devices, default_device_rules, device_program, rules_for_host_device, DeviceAccess,
+    DeviceKind, DeviceRule, Instruction,
 };
 pub use manager::{swap_max_from_total, CgroupManager, IoDeviceLimit, ResourceLimits};
 pub use quantity::{

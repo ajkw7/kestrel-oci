@@ -75,7 +75,7 @@ Not supported: plugins of a network in separate files (`loadOnlyInlinedPlugins: 
 - A character device 0:0 in a layer hides the file below it, like a `.wh.` file. OverlayFS knows no other meaning for it.
 - Device nodes in an image cannot be opened. Kestrel mounts the root filesystem with `nodev`, also that of `kestrel-runc` bundles. `/dev` is a separate mount with the usual devices only.
 - File capabilities give a process nothing by default, because containers run with `no_new_privs` (see [Security settings](#security-settings)). `kestreld` then also mounts root filesystems with `nosuid`, so a program such as `ping` starts even if the container lacks the capability on its file. In `kestrel-runc` bundles, and in containers that may gain privileges, the kernel refuses to start it.
-- Layers unpacked by older versions stay as they are. Pull the image again to get its devices, FIFOs and capabilities.
+- Layers unpacked by older versions are unpacked again, from the stored blobs, before a new container uses them. The first container of each image takes longer then, and the old directories need space until an image is removed. If a blob is missing, a warning says so and the old directory is used.
 - Removing an image frees the layers that no container needs. For containers from the first version, which did not record their layers, `kestreld` looks at what is mounted. If such a container is not mounted, for example after a reboot, that only counts if `kestreld` runs as root in the host's PID namespace. Otherwise nothing is freed until the container is deleted, and a warning says so.
 - The first version finds images that this one has pulled, so a downgrade does not pull them again. Exceptions are references whose file name is too long or already taken by another one: `a/b:v1` and `a_b:v1` share a name there. Images pulled by the version in between are found after they have been pulled again.
 - Root of a user namespace can also unpack and mount layers, if all owners in the image are mapped there. Otherwise the pull fails.
@@ -85,14 +85,15 @@ Not supported: plugins of a network in separate files (`loadOnlyInlinedPlugins: 
 These apply to a container's first process and to `exec`. What cannot be enforced stops the container from being created, both through CRI and from bundles (`kestrel-runc`).
 
 - **`no_new_privs`** is always set unless something asks for the opposite, so that setuid programs and file capabilities give nothing. This is stricter than other runtimes.
-  - A bundle turns it off with an explicit `"noNewPrivileges": false`. If the field is missing, it stays on. containerd and other managers written in Go leave `false` out, so with them it is always on.
+  - A bundle turns it off with an explicit `"noNewPrivileges": false`. If the field is missing, it stays on. containerd and other managers written in Go leave `false` out, so with them it is on by default.
+  - `kestrel-runc --allow-privilege-escalation`, or `KESTREL_ALLOW_PRIVILEGE_ESCALATION=1` in its environment, turns it off where the field is missing, as other runtimes do. containerd passes its environment on, so set the variable for its service (`systemctl edit containerd`). It then applies to all containers of `kestrel-runc`, except those whose bundle says `true`, as for pods with `allowPrivilegeEscalation: false`.
   - `kestreld --allow-privilege-escalation` turns it off for all containers of pods, except those with `allowPrivilegeEscalation: false`. CRI does not tell whether a pod asks for `true` or says nothing, so without the option neither has an effect.
   - Containers without it get no more than the capabilities in their own set, also through setuid programs. A command run in a container has the container's setting, and `process.json` can only make that stricter.
 - **Seccomp:** profiles in a bundle, `Localhost` profiles and `RuntimeDefault`, which is containerd's and Docker's default profile. x86-64 and arm64 only. The filter is installed last, after capabilities are dropped and `no_new_privs` is set. Without `no_new_privs` it comes just before the change of user, so the profile must allow `setresuid`. Processes of another architecture are killed even if the profile lists it, so 32-bit programs do not run under a profile. `SCMP_ACT_NOTIFY` is refused.
 - **Sysctls:** only those of the container's own network, IPC and UTS namespaces. The two that containerd and Docker set by themselves are skipped with a warning where they cannot be set.
 - **AppArmor:** the profile must be loaded. `RuntimeDefault` means `kestrel-default`: on nodes with AppArmor, load `deploy/apparmor-kestrel-default` first. On hosts without AppArmor, that profile and the default ones of containerd, Docker, CRI-O and Podman are skipped with a warning, and any other is an error. A pod that names no profile gets none.
 - **SELinux:** process and mount labels in a bundle. They are an error on hosts without SELinux, where container managers set none by themselves. `kestreld` itself sets no labels, also on hosts with SELinux.
-- **Devices:** a filter on the container's cgroup, the same as runc's, only lets it open the usual devices, wherever the device node is. Devices that kubelet passes for a container, for example from a device plugin, and rules in a bundle (`linux.resources.devices`) add others. It needs real root and a kernel with `CONFIG_CGROUP_BPF`. Where it cannot be installed, a warning is logged and the container runs without it. A container with `CAP_MKNOD` or `CAP_SYS_ADMIN` could then open any device.
+- **Devices:** a filter on the container's cgroup, the same as runc's, only lets it open the usual devices, wherever the device node is. Devices that kubelet passes for a container, for example from a device plugin, and rules in a bundle (`linux.resources.devices`) add others. It needs a kernel with `CONFIG_CGROUP_BPF`. If it cannot be installed, the container is not created, as in runc. Exceptions, with a warning, are containers that may use all devices anyway, and those that another user than root starts in a user namespace. In a user namespace there is no filter: nobody can create devices there.
 - Ambient capabilities in a bundle are left out with a warning.
 
 ## Container processes
@@ -102,6 +103,10 @@ Processes in containers start with the umask 0022, whatever that of `kestreld` o
 Containers get the usual links in `/dev` (`fd`, `stdin`, `stdout`, `stderr`, `ptmx`) and a private devpts. Existing files are kept. If a directory of the host is bind-mounted at `/dev`, nothing is created in it.
 
 The output of `kestreld`'s containers reaches their logs through a small monitor process per container, which goes on running while `kestreld` is restarted. If systemd starts `kestreld`, set `KillMode=process` in its unit: otherwise a restart ends the monitors, and containers fail when they next write to stdout or stderr.
+
+Once the output of a pod's container is in the log file for kubelet, the space of the runtime's own copy is given back, except for the last 16 MiB or a little more. `kestrel logs` then starts there. This needs a file system with holes, such as ext4 or XFS. The output of other containers is kept until they are deleted.
+
+`kestreld --container-log-limit 100Mi` limits the logs of those other containers, from the native API or the operator, for stdout and stderr each. **Older output is then lost.** Up to 1 MiB more than the limit is kept, and `kestrel logs` can start in the middle of a line. The limit applies to containers that are created while it is set, and goes on working while `kestreld` is restarted. If the file system has no holes, `kestreld` does not start with this option.
 
 `kestreld`, `kestrel` and `kestrel-runc` start themselves anew, with the argument `kestrel-container-helper`, for everything that has to be done inside a container before its command runs. That process and the monitors run from a sealed copy of the program in memory, so that no container can reach the program on the host. `kestreld` makes the copy once and keeps it, `kestrel-runc` for each `create` and `exec`. It needs `/proc`. Where the kernel refuses programs in memory, as with the sysctl `vm.memfd_noexec` at 2, the copy is on a read-only tmpfs of its own that is mounted nowhere. That takes `CAP_SYS_ADMIN`. If neither is possible, containers fail to start with an error that names both attempts. If the program does not run as root, the copy gets its capabilities, also those from the program's file. Containers do not.
 
@@ -144,15 +149,15 @@ kind delete cluster --name kestrel-e2e
 
 ### Tests that need root
 
-Most container tests run in unprivileged user namespaces, and print `SKIPPED` with the reason where those are not available. One of them needs `newuidmap` (package `uidmap`) and a range for the user in `/etc/subuid`.
+Most container tests run in unprivileged user namespaces, and print `SKIPPED` with the reason where those are not available. Three of them need `newuidmap` (package `uidmap`) and a range for the user in `/etc/subuid`.
 
-Six more need real root, for device nodes, files of several users, setuid programs, `vm.memfd_noexec` and the device filter. This builds as the current user and runs only the test programs with `sudo`:
+Eight more need real root, for device nodes, files of several users, groups in a new user namespace, setuid programs, `vm.memfd_noexec` and the device filter. This builds as the current user and runs only the test programs with `sudo`:
 
 ```bash
 cargo --config "target.'cfg(target_os = \"linux\")'.runner = 'sudo'" test -p kestrel-runtime --test image_layers_tests -- --ignored
 ```
 
-They use mount and PID namespaces of their own, a temporary directory, and a tmpfs in place of the cgroup hierarchy. Only the one for the device filter creates a cgroup in the real hierarchy, below `kestrel.slice`, and removes it.
+They use mount and PID namespaces of their own, a temporary directory, and a cgroup each, `/sys/fs/cgroup/kestrel-<test>`, which they remove.
 
 The networking test needs root and the CNI reference plugins `bridge` and `host-local` in `/opt/cni/bin` (or in `KESTREL_TEST_CNI_BIN`). It runs in a network namespace of its own and leaves the node's network alone:
 
@@ -162,7 +167,7 @@ cargo test --offline --config 'target."cfg(unix)".runner="sudo -E"' -p kestrel-d
 
 ## Protobuf stubs
 
-Regenerate Go protobuf stubs (Rust stubs build via `build.rs`):
+Regenerate Go protobuf stubs (Rust stubs build via `build.rs`). `mise install` gets `protoc` and the two Go plugins in the versions the stubs were made with:
 
 ```bash
 protoc -I proto --go_out=operator/pkg/runtimepb --go_opt=module=github.com/ajkw7/kestrel-oci/operator/pkg/runtimepb \

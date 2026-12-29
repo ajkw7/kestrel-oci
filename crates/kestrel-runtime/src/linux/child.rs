@@ -17,8 +17,11 @@ use crate::linux::engine::{kill_cgroup, ATTACH_STDIN, ATTACH_TERMINAL, MAX_REPOR
 use crate::linux::helper::{Descriptors, Fd};
 use crate::linux::security::{self, ContainerSecurity, ProcessSecurity};
 use crate::linux::{namespaces, rootfs, syscall};
-use crate::spec::{ContainerStdio, NamespaceType, OciSpec, ProcessSpec};
+use crate::spec::{cgroup_v2_mounts, ContainerStdio, NamespaceType, OciSpec, ProcessSpec};
 use crate::RuntimeError;
+
+/// The start of a log is freed in steps of this size, a multiple of any block size.
+const FREE_STEP: u64 = 1024 * 1024;
 
 /// What processes in containers start with, as in runc. The daemon's own may be stricter.
 const CONTAINER_UMASK: libc::mode_t = 0o022;
@@ -74,6 +77,8 @@ pub struct MonitorEnds {
     pub stdio: ContainerStdio,
     pub output: Option<[Fd; 2]>,
     pub logs: [Fd; 2],
+    /// How much of each log to keep, if not all.
+    pub log_limit: Option<u64>,
     pub console: Option<Fd>,
     pub input: Option<Fd>,
     pub listener: Option<Fd>,
@@ -131,6 +136,7 @@ pub fn create(request: Create, mut fds: Descriptors) -> Result<Infallible, Runti
         None => None,
     };
     let init = Init {
+        new_cgroup_ns: request.unshare & libc::CLONE_NEWCGROUP != 0,
         allow_suid: request.nosuid_is_ours && !request.spec.process.no_new_privileges,
         spec: request.spec,
         security: request.security,
@@ -145,8 +151,9 @@ pub fn create(request: Create, mut fds: Descriptors) -> Result<Infallible, Runti
     for (namespace, flag) in request.enter {
         syscall::setns(fds.take(namespace)?.as_raw_fd(), flag)?;
     }
-    if request.unshare != 0 {
-        syscall::unshare(request.unshare)?;
+    let unshare = request.unshare & !libc::CLONE_NEWCGROUP;
+    if unshare != 0 {
+        syscall::unshare(unshare)?;
     }
     if !(request.new_process || monitor.is_some()) {
         syscall::write_fd(pid.as_raw_fd(), &std::process::id().to_le_bytes())?;
@@ -235,8 +242,10 @@ pub fn exec(request: Exec, mut fds: Descriptors) -> Result<Infallible, RuntimeEr
         Ok(0) => {
             let run = || -> Result<Infallible, RuntimeError> {
                 syscall::set_umask(CONTAINER_UMASK);
-                if let Some(ref proc) = proc {
-                    security.apply_labels(proc)?;
+                // Closed before the working directory is set, or `cwd` could lead through it to the
+                // host's files.
+                if let Some(proc) = proc {
+                    security.apply_labels(&proc)?;
                 }
                 if let Some((ref console, _, _, detach)) = caller {
                     if detach || console.is_some() {
@@ -246,10 +255,7 @@ pub fn exec(request: Exec, mut fds: Descriptors) -> Result<Infallible, RuntimeEr
                         attach_new_terminal(socket.as_raw_fd(), process.uid)?;
                     }
                 }
-                env::set_current_dir(&cwd).map_err(|source| RuntimeError::Io {
-                    path: cwd.clone(),
-                    source,
-                })?;
+                enter_working_dir(&cwd)?;
                 if caller.is_none() {
                     chown_stdio_pipes(process.uid);
                 }
@@ -281,6 +287,7 @@ struct Init {
     spec: OciSpec,
     security: ContainerSecurity,
     allow_suid: bool,
+    new_cgroup_ns: bool,
     release: OwnedFd,
     report: Option<OwnedFd>,
     start_listener: Option<OwnedFd>,
@@ -294,6 +301,7 @@ impl Init {
             spec,
             security,
             allow_suid,
+            new_cgroup_ns,
             release,
             report,
             start_listener,
@@ -311,6 +319,7 @@ impl Init {
             &spec,
             &security,
             allow_suid,
+            new_cgroup_ns,
             &streams,
             console_socket.as_ref(),
         );
@@ -353,9 +362,14 @@ fn setup_container(
     spec: &OciSpec,
     security: &ContainerSecurity,
     allow_suid: bool,
+    new_cgroup_ns: bool,
     streams: &InitStreams,
     console_socket: Option<&PathBuf>,
 ) -> Result<(), RuntimeError> {
+    if new_cgroup_ns {
+        // Its root is the cgroup of the caller, which is the container's only by now.
+        syscall::unshare(libc::CLONE_NEWCGROUP)?;
+    }
     let is_new = |ns_type| {
         spec.linux
             .namespaces
@@ -407,7 +421,7 @@ fn setup_container(
     syscall::set_umask(CONTAINER_UMASK);
     rootfs::setup_container_rootfs(
         &spec.root.path,
-        &spec.mounts,
+        &cgroup_v2_mounts(spec),
         spec.root.readonly,
         allow_suid,
         &spec.linux.masked_paths,
@@ -419,10 +433,7 @@ fn setup_container(
         attach_new_terminal(console.as_raw_fd(), spec.process.uid)?;
     }
 
-    env::set_current_dir(&spec.process.cwd).map_err(|source| RuntimeError::Io {
-        path: spec.process.cwd.clone(),
-        source,
-    })?;
+    enter_working_dir(&spec.process.cwd)?;
 
     let program = spec
         .process
@@ -430,6 +441,15 @@ fn setup_container(
         .first()
         .ok_or(RuntimeError::EmptyCommand)?;
     syscall::check_program(program, &spec.process.env)
+}
+
+/// Fails if `cwd` leads out of the container, as `/proc/self/fd/7` can.
+fn enter_working_dir(cwd: &str) -> Result<(), RuntimeError> {
+    env::set_current_dir(cwd).map_err(|source| RuntimeError::Io {
+        path: cwd.to_string(),
+        source,
+    })?;
+    syscall::check_working_dir()
 }
 
 /// The ends of a container's streams that its init process gets.
@@ -454,13 +474,49 @@ impl InitStreams {
     }
 }
 
+/// The file for one stream of a container.
+struct Log {
+    file: fs::File,
+    limit: Option<u64>,
+    size: u64,
+    /// How much of the start has been freed.
+    freed: u64,
+}
+
+impl Log {
+    fn new(file: fs::File, limit: Option<u64>) -> Self {
+        let size = file.metadata().map_or(0, |meta| meta.len());
+        Self {
+            file,
+            limit,
+            size,
+            freed: 0,
+        }
+    }
+
+    fn append(&mut self, data: &[u8]) {
+        // With a full disk, losing output is better than stopping the container.
+        let _ = self.file.write_all(data);
+        let Some(limit) = self.limit else {
+            return;
+        };
+        self.size += data.len() as u64;
+        let end = self.size.saturating_sub(limit) / FREE_STEP * FREE_STEP;
+        if end > self.freed {
+            // It was possible when the runtime was opened. After a failure, the next step tries again.
+            let _ = syscall::punch_hole(&self.file, end);
+            self.freed = end;
+        }
+    }
+}
+
 /// What the monitor holds of a container's streams. The container does not get the logs themselves, as
 /// it would empty them with `echo > /dev/stdout`.
 struct ContainerStreams {
     stdio: ContainerStdio,
     /// The first is the master of the terminal if there is one.
     pipes: [Option<fs::File>; 2],
-    logs: [fs::File; 2],
+    logs: [Log; 2],
     /// Where the terminal's master arrives.
     console: Option<OwnedFd>,
     /// What writes to stdin. For as long as this is open, stdin does not end between clients.
@@ -475,6 +531,7 @@ impl ContainerStreams {
             stdio,
             output,
             logs: [out, err],
+            log_limit,
             console,
             input,
             listener,
@@ -486,7 +543,10 @@ impl ContainerStreams {
         Ok(Self {
             stdio,
             pipes,
-            logs: [fds.take(out)?.into(), fds.take(err)?.into()],
+            logs: [
+                Log::new(fds.take(out)?.into(), log_limit),
+                Log::new(fds.take(err)?.into(), log_limit),
+            ],
             console: fds.take_if(console)?,
             input: fds.take_if(input)?,
             listener: fds.take_if(listener)?.map(UnixListener::from),
@@ -498,7 +558,7 @@ impl ContainerStreams {
             .pipes
             .iter()
             .flatten()
-            .chain(&self.logs)
+            .chain(self.logs.iter().map(|log| &log.file))
             .map(AsRawFd::as_raw_fd);
         let others = self
             .console
@@ -599,8 +659,7 @@ impl ContainerStreams {
             match pipe.as_mut().map(|pipe| pipe.read(&mut buffer)) {
                 Some(Ok(n @ 1..)) => {
                     copied = true;
-                    // With a full disk, losing output is better than stopping the container.
-                    let _ = log.write_all(&buffer[..n]);
+                    log.append(&buffer[..n]);
                 }
                 Some(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => {}
                 _ => *pipe = None,

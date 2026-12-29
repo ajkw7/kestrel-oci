@@ -1,4 +1,5 @@
 use clap::Parser;
+use kestrel_cgroups::parse_memory_bytes;
 use kestrel_daemon::{
     start_server_with_cri, CniConfig, KestrelCriService, KestrelRuntimeService, ListenEndpoint,
     RuntimeBackend,
@@ -44,6 +45,12 @@ struct Cli {
     #[arg(long)]
     allow_privilege_escalation: bool,
 
+    /// Keep only about this much of each of stdout and stderr of a container, such as 100Mi, and lose
+    /// older output. For new containers of the native API and the operator; kubelet limits the logs of
+    /// pods. Without this, all output is kept until the container is deleted.
+    #[arg(long, value_name = "SIZE", value_parser = parse_memory_bytes, conflicts_with = "simulate")]
+    container_log_limit: Option<u64>,
+
     /// Directory with the CNI network configuration for pods. The first valid file, by name, counts.
     #[arg(long, default_value = "/etc/cni/net.d", conflicts_with = "simulate")]
     cni_conf_dir: PathBuf,
@@ -78,13 +85,19 @@ fn default_listen(simulate: bool) -> &'static str {
 fn open_backend(
     state_dir: &std::path::Path,
     simulate: bool,
+    log_limit: Option<u64>,
 ) -> Result<RuntimeBackend, Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
     if !simulate {
-        let rt = kestrel_runtime::LinuxContainerRuntime::open(state_dir.join("runtime"))?;
+        let mut rt = kestrel_runtime::LinuxContainerRuntime::open(state_dir.join("runtime"))?;
+        if let Some(bytes) = log_limit {
+            rt = rt.with_log_limit(bytes)?;
+        }
         return Ok(RuntimeBackend::Linux(Arc::new(rt)));
     }
-    let _ = simulate;
+    if !simulate && log_limit.is_some() {
+        return Err("--container-log-limit only works on Linux".into());
+    }
     let rt = SimulatedContainerRuntime::open(state_dir.join("runtime"))?;
     Ok(RuntimeBackend::Simulated(Arc::new(rt)))
 }
@@ -107,7 +120,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = ListenEndpoint::parse(listen_raw)?;
 
     let image_store = ImageStore::open(cli.state_dir.join("images"))?;
-    let backend = open_backend(&cli.state_dir, cli.simulate)?;
+    let backend = open_backend(&cli.state_dir, cli.simulate, cli.container_log_limit)?;
     let mode = backend.mode_name();
     let svc = KestrelRuntimeService::new(image_store.clone(), backend.clone());
     let cri_svc = if cli.disable_cri {

@@ -1,9 +1,8 @@
 use clap::{Args, Parser, Subcommand};
-use kestrel_cgroups::{swap_max_from_total, CgroupStats, ResourceLimits};
+use kestrel_cgroups::{CgroupStats, ResourceLimits};
 use kestrel_runtime::{
-    load_process_json, oci_cpu_shares_to_weight, parse_signal, ContainerRuntime,
-    CreateFromBundleOpts, ExecAttachOpts, ExecSpec, OciState, SimulatedContainerRuntime,
-    OCI_RUNTIME_VERSION,
+    load_process_json, parse_signal, ContainerRuntime, CreateFromBundleOpts, ExecAttachOpts,
+    ExecSpec, OciState, SimulatedContainerRuntime, OCI_RUNTIME_VERSION,
 };
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -42,6 +41,11 @@ pub struct OciGlobalOpts {
     /// Enable systemd cgroup management (`slice:prefix:name`).
     #[arg(long = "systemd-cgroup", global = true)]
     pub systemd_cgroup: bool,
+
+    /// Let setuid programs and file capabilities work in containers whose bundle does not say
+    /// `"noNewPrivileges": true`. KESTREL_ALLOW_PRIVILEGE_ESCALATION=1 does the same.
+    #[arg(long, global = true)]
+    pub allow_privilege_escalation: bool,
 
     /// Enable debug output for logging.
     #[arg(long, global = true)]
@@ -284,6 +288,8 @@ pub fn execute(
                 systemd_cgroup: opts.systemd_cgroup,
                 inherit_stdio: true,
                 no_pivot,
+                allow_privilege_escalation: opts.allow_privilege_escalation
+                    || std::env::var("KESTREL_ALLOW_PRIVILEGE_ESCALATION").as_deref() == Ok("1"),
             };
             with_runtime(&opts.root, simulate, |rt| {
                 rt.create_from_bundle(create_opts)?;
@@ -497,67 +503,7 @@ fn parse_oci_resources(raw: &str) -> Result<ResourceLimits, String> {
     }
     let val: serde_json::Value =
         serde_json::from_str(raw).map_err(|err| format!("invalid resources JSON: {err}"))?;
-    let mut limits = ResourceLimits::default();
-
-    if let Some(mem) = val.get("memory").and_then(serde_json::Value::as_object) {
-        if let Some(limit) = mem.get("limit").and_then(serde_json::Value::as_i64) {
-            if limit < 0 {
-                limits.memory_max_bytes = Some(u64::MAX);
-            } else if limit > 0 {
-                limits.memory_max_bytes = Some(limit as u64);
-            }
-        }
-        if let Some(res) = mem.get("reservation").and_then(serde_json::Value::as_i64) {
-            if res < 0 {
-                limits.memory_high_bytes = Some(u64::MAX);
-            } else if res > 0 {
-                limits.memory_high_bytes = Some(res as u64);
-            }
-        }
-        if let Some(swap) = mem.get("swap").and_then(serde_json::Value::as_i64) {
-            let mem_limit = mem
-                .get("limit")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0);
-            limits.memory_swap_max_bytes =
-                swap_max_from_total(swap, mem_limit).map_err(|err| err.to_string())?;
-        }
-    }
-    if let Some(cpu) = val.get("cpu").and_then(serde_json::Value::as_object) {
-        if let Some(period) = cpu.get("period").and_then(serde_json::Value::as_u64) {
-            if period > 0 {
-                limits.cpu_period_us = period;
-            }
-        }
-        if let Some(quota) = cpu.get("quota").and_then(serde_json::Value::as_i64) {
-            if quota < 0 {
-                limits.cpu_quota_us = Some(u64::MAX);
-            } else if quota > 0 {
-                limits.cpu_quota_us = Some(quota as u64);
-            }
-        }
-        if let Some(shares) = cpu.get("shares").and_then(serde_json::Value::as_u64) {
-            if shares > 0 {
-                limits.cpu_weight = Some(oci_cpu_shares_to_weight(shares));
-            }
-        }
-        if let Some(cpus) = cpu.get("cpus").and_then(serde_json::Value::as_str) {
-            limits.cpuset_cpus = Some(cpus.to_string());
-        }
-        if let Some(mems) = cpu.get("mems").and_then(serde_json::Value::as_str) {
-            limits.cpuset_mems = Some(mems.to_string());
-        }
-    }
-    if let Some(pids) = val.get("pids").and_then(serde_json::Value::as_object) {
-        if let Some(limit) = pids.get("limit").and_then(serde_json::Value::as_i64) {
-            if limit < 0 {
-                limits.pids_max = Some(u64::MAX);
-            } else if limit > 0 {
-                limits.pids_max = Some(limit as u64);
-            }
-        }
-    }
-    Ok(limits)
+    kestrel_runtime::parse_oci_resources(val).map_err(|err| err.to_string())
 }
 
 fn parse_interval_duration(raw: &str) -> Result<Duration, String> {
@@ -680,6 +626,20 @@ mod tests {
         assert_eq!(limits.cpu_period_us, 100_000);
         assert_eq!(limits.pids_max, Some(u64::MAX));
         assert!(limits.cpu_weight.is_some());
+
+        // The same as for a bundle.
+        let limits = parse_oci_resources(
+            r#"{
+                "memory": { "reservation": 1000 },
+                "cpu": { "cpus": "0-1" },
+                "unified": { "memory.high": "2000" }
+            }"#,
+        )?;
+        assert_eq!(limits.memory_high_bytes, None);
+        assert_eq!(limits.unified["memory.low"], "1000");
+        assert_eq!(limits.unified["memory.high"], "2000");
+        assert_eq!(limits.cpuset_cpus.as_deref(), Some("0-1"));
+        assert!(parse_oci_resources(r#"{ "memory": { "limit": "1Gi" } }"#).is_err());
         Ok(())
     }
 
@@ -719,6 +679,7 @@ mod tests {
             log_format: "text".to_string(),
             systemd_cgroup: false,
             debug: false,
+            allow_privilege_escalation: false,
             simulate: true,
         };
         let cmd = OciCommands::Exec {

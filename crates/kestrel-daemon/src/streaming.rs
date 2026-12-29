@@ -5,6 +5,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
+use kestrel_runtime::log_files::skip_hole;
 use kestrel_runtime::{ContainerStatus, ExecSpec, ResizeFn, RuntimeError, StreamingExecHandle};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -709,6 +710,7 @@ fn read_log_tail(path: &FsPath, offset: &mut u64) -> Vec<u8> {
     let Ok(mut file) = std::fs::File::open(path) else {
         return Vec::new();
     };
+    *offset = skip_hole(&file, *offset);
     if file.seek(SeekFrom::Start(*offset)).is_err() {
         return Vec::new();
     }

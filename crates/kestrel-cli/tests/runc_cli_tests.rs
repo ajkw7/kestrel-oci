@@ -209,6 +209,43 @@ fn kestrel_runc_full_containerd_lifecycle() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+#[test]
+fn privilege_escalation_can_be_allowed_by_option_or_environment(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    fs::write(
+        tmp.path().join("config.json"),
+        r#"{ "process": { "args": ["/bin/true"] }, "root": { "path": "rootfs" } }"#,
+    )?;
+    let root = tmp.path().join("root");
+    for (id, option, variable, expected) in [
+        ("neither", false, None, false),
+        ("off", false, Some("0"), false),
+        ("option", true, None, true),
+        ("variable", false, Some("1"), true),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kestrel-runc"));
+        command.env_remove("KESTREL_ALLOW_PRIVILEGE_ESCALATION");
+        command.args(["--simulate", "--root"]).arg(&root);
+        if option {
+            command.arg("--allow-privilege-escalation");
+        }
+        if let Some(value) = variable {
+            command.env("KESTREL_ALLOW_PRIVILEGE_ESCALATION", value);
+        }
+        let out = command
+            .args(["create", "--bundle"])
+            .arg(tmp.path())
+            .arg(id)
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+        let state = fs::read_to_string(root.join("containers").join(id).join("state.json"))?;
+        let state: serde_json::Value = serde_json::from_str(&state)?;
+        assert_eq!(state["allowPrivilegeEscalation"] == true, expected, "{id}");
+    }
+    Ok(())
+}
+
 /// Runs a real container, in a cgroup that systemd hands to us and new namespaces, so without root.
 #[cfg(target_os = "linux")]
 #[test]

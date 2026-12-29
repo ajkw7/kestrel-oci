@@ -1,11 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use kestrel_oci::store::unpack_tar_safely;
 use kestrel_oci::{
     resolve_command, BearerChallenge, ContainerConfig, ImageRef, ImageStore, MockImageFile,
     MockRegistry, OciError, Reference, RegistryClient, StoredImageMetadata,
 };
+use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Write;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -274,14 +278,25 @@ fn unpacks_modes_links_and_whiteouts() -> Result<(), Box<dyn std::error::Error>>
     assert!(!root.join("etc/.wh.gone").exists());
     assert_eq!(fs::read_to_string(root.join("var/kept"))?, "kept");
     assert_eq!(fs::read_to_string(root.join("opt/new"))?, "new");
-    // Unprivileged runs cannot set `trusted.overlay.opaque` and keep the OCI marker.
+    // Root sets an attribute of overlayfs, others keep the OCI marker.
     for dir in ["var", "opt"] {
-        assert!(
-            root.join(dir).join(".wh..wh..opq").exists(),
-            "{dir} is not opaque"
-        );
+        let dir = root.join(dir);
+        let is_opaque = dir.join(".wh..wh..opq").exists()
+            || has_xattr(&dir, c"trusted.overlay.opaque")?
+            || has_xattr(&dir, c"user.overlay.opaque")?;
+        assert!(is_opaque, "{} is not opaque", dir.display());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn has_xattr(path: &Path, name: &std::ffi::CStr) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: both strings are NUL-terminated, and with a size of 0 nothing is written.
+    let size = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    Ok(size >= 0)
 }
 
 /// Append an entry with extended attributes and, for devices, a number.
@@ -647,6 +662,83 @@ async fn nothing_is_freed_during_a_pull() -> Result<(), Box<dyn std::error::Erro
     drop((pull, also));
     let _ = store.remove_image(image, no_containers);
     assert_eq!(stored(&store)?, [""; 0]);
+    Ok(())
+}
+
+/// A blob of a layer with the files `a` and `b`, which are compressed separately.
+fn two_member_layer(store: &ImageStore) -> Result<String, Box<dyn std::error::Error>> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for name in ["a", "b"] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, name, name.as_bytes())?;
+    }
+    let tar = builder.into_inner()?;
+    let mut blob = Vec::new();
+    for part in [&tar[..1024], &tar[1024..]] {
+        let mut encoder = GzEncoder::new(&mut blob, Compression::default());
+        encoder.write_all(part)?;
+        encoder.finish()?;
+    }
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&blob)));
+    store.write_verified_blob(&digest, blob.as_slice())?;
+    Ok(digest)
+}
+
+#[test]
+fn layers_can_consist_of_several_gzip_members() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let store = ImageStore::open(tmp.path())?;
+    let digest = two_member_layer(&store)?;
+    let dir = store.extract_layer(&digest, true)?;
+    assert_eq!(fs::read_to_string(dir.join("a"))?, "a");
+    assert_eq!(fs::read_to_string(dir.join("b"))?, "b");
+    Ok(())
+}
+
+#[tokio::test]
+async fn layers_of_earlier_versions_are_unpacked_again() -> Result<(), Box<dyn std::error::Error>> {
+    let (_tmp, store, images) = store_with(&[("v1", &["base", "app"])]).await?;
+    let (image, pulled) = &images[0];
+    // Nothing to do for a layer that this version has unpacked.
+    assert_eq!(&store.renew_layers(pulled.clone()), pulled);
+
+    // The topmost layer was unpacked by an earlier version, in part. The blob of the one below is gone.
+    let digest = two_member_layer(&store)?;
+    let old = |digest: &str| -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let name = format!("{}-v4", ImageStore::parse_sha256_hex(digest)?);
+        let dir = store.root().join("layers").join(name);
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    };
+    let base = &pulled.layer_digests[0];
+    fs::remove_file(store.blob_path(base)?)?;
+    fs::remove_dir_all(store.layer_dir(base)?)?;
+    let stored = StoredImageMetadata {
+        layer_digests: vec![base.clone(), digest.clone()],
+        lower_dirs: vec![old(&digest)?, old(base)?],
+        ..pulled.clone()
+    };
+    store.save_image_metadata(image, &stored)?;
+
+    let renewed = store.renew_layers(stored.clone());
+    assert_eq!(renewed.lower_dirs, [store.layer_dir(&digest)?, old(base)?]);
+    assert!(renewed.lower_dirs[0].join("b").exists());
+    assert_eq!(store.get_image(image)?, renewed);
+    store.remove_image(image, no_containers)?;
+    assert!(!stored.lower_dirs[0].exists());
+
+    // An image that was removed meanwhile does not come back.
+    let digest = two_member_layer(&store)?;
+    let gone = StoredImageMetadata {
+        layer_digests: vec![digest.clone()],
+        lower_dirs: vec![old(&digest)?],
+        ..pulled.clone()
+    };
+    assert_ne!(store.renew_layers(gone.clone()), gone);
+    assert!(store.get_image(image).is_err());
     Ok(())
 }
 

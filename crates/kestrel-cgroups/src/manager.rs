@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use crate::quantity::{
@@ -23,17 +24,15 @@ pub struct IoDeviceLimit {
 impl IoDeviceLimit {
     pub fn to_cgroup_line(&self) -> Option<String> {
         let mut parts = Vec::new();
-        if let Some(v) = self.rbps {
-            parts.push(format!("rbps={v}"));
-        }
-        if let Some(v) = self.wbps {
-            parts.push(format!("wbps={v}"));
-        }
-        if let Some(v) = self.riops {
-            parts.push(format!("riops={v}"));
-        }
-        if let Some(v) = self.wiops {
-            parts.push(format!("wiops={v}"));
+        for (name, limit) in [
+            ("rbps", self.rbps),
+            ("wbps", self.wbps),
+            ("riops", self.riops),
+            ("wiops", self.wiops),
+        ] {
+            if let Some(limit) = limit {
+                parts.push(format!("{name}={}", limit_value(limit)));
+            }
         }
         if parts.is_empty() {
             return None;
@@ -56,6 +55,9 @@ pub struct ResourceLimits {
     pub pids_max: Option<u64>,
     #[serde(default)]
     pub io_limits: Vec<IoDeviceLimit>,
+    /// From 10 to 1000, as in cgroup v1 and OCI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_weight: Option<u16>,
     /// Lists such as `0-3,7`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpuset_cpus: Option<String>,
@@ -80,6 +82,7 @@ impl Default for ResourceLimits {
             memory_swap_max_bytes: None,
             pids_max: None,
             io_limits: Vec::new(),
+            io_weight: None,
             cpuset_cpus: None,
             cpuset_mems: None,
             hugepage_limits: BTreeMap::new(),
@@ -126,6 +129,11 @@ impl ResourceLimits {
                 format!("{value:?}"),
             ))
         };
+        if let Some(weight) = self.io_weight {
+            if !(10..=1000).contains(&weight) {
+                return invalid("block I/O weight", &weight.to_string());
+            }
+        }
         for (name, list) in [
             ("cpuset.cpus", &self.cpuset_cpus),
             ("cpuset.mems", &self.cpuset_mems),
@@ -448,16 +456,18 @@ impl CgroupManager {
             )?;
         }
         if !limits.io_limits.is_empty() {
-            let lines: Vec<String> = limits
-                .io_limits
-                .iter()
-                .filter_map(IoDeviceLimit::to_cgroup_line)
-                .collect();
-            if !lines.is_empty() {
-                write_string(
-                    &cgroup_dir.join("io.max"),
-                    &format!("{}\n", lines.join("\n")),
-                )?;
+            let lines = limits.io_limits.iter().filter_map(|l| l.to_cgroup_line());
+            write_lines(&cgroup_dir.join("io.max"), lines)?;
+        }
+        if let Some(weight) = limits.io_weight {
+            // The file of the BFQ scheduler, if that is there, has the same range. The conversion is
+            // that of runc.
+            let bfq = cgroup_dir.join("io.bfq.weight");
+            if bfq.exists() {
+                write_string(&bfq, &format!("{weight}\n"))?;
+            } else {
+                let weight = 1 + (u32::from(weight) - 10) * 9999 / 990;
+                write_string(&cgroup_dir.join("io.weight"), &format!("{weight}\n"))?;
             }
         }
         for (name, list) in [
@@ -494,6 +504,16 @@ impl CgroupManager {
     /// Move a process into a cgroup directory by writing its PID to `cgroup.procs`.
     pub fn add_pid_at(&self, dir: &Path, pid: u32) -> Result<(), CgroupError> {
         write_string(&dir.join("cgroup.procs"), &format!("{pid}\n"))
+    }
+
+    /// The cgroup that a process is in, going by its `/proc/<pid>/cgroup`. `None` if that is not `dir` or
+    /// below it.
+    pub fn cgroup_within(&self, dir: &Path, proc_cgroup: &str) -> Option<PathBuf> {
+        let path = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::/"))?;
+        // Relative to the root of the reader's cgroup namespace, and `..` leads out of that.
+        let is_plain = |part| matches!(part, Component::Normal(_));
+        let current = self.cgroup_root.join(path);
+        (Path::new(path).components().all(is_plain) && current.starts_with(dir)).then_some(current)
     }
 
     /// Move a process into this container's cgroup by writing its PID to `cgroup.procs`.
@@ -585,6 +605,21 @@ fn create_dir_all(path: &Path) -> Result<(), CgroupError> {
 
 fn write_string(path: &Path, content: &str) -> Result<(), CgroupError> {
     fs::write(path, content).map_err(|source| CgroupError::Io {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+/// Write each line on its own, as the kernel takes one device at a time.
+fn write_lines(path: &Path, lines: impl Iterator<Item = String>) -> Result<(), CgroupError> {
+    let write = || {
+        let mut file = fs::File::create(path)?;
+        for line in lines {
+            file.write_all(format!("{line}\n").as_bytes())?;
+        }
+        Ok(())
+    };
+    write().map_err(|source| CgroupError::Io {
         path: path.display().to_string(),
         source,
     })

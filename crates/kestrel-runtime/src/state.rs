@@ -47,6 +47,9 @@ pub struct OciState {
     pub overlay_merged: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub external_rootfs: bool,
+    /// Whether a bundle that says nothing about it lets programs gain privileges.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_privilege_escalation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,6 +82,7 @@ impl OciState {
             cgroup_path: None,
             overlay_merged: None,
             external_rootfs: false,
+            allow_privilege_escalation: false,
             sandbox_id: None,
             started_at: None,
             finished_at: None,

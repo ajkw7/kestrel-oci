@@ -1592,6 +1592,43 @@ fn seed_image_metadata(
 }
 
 #[tokio::test]
+async fn cri_images_say_which_user_they_run_as() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let images_dir = tmp.path().join("images");
+    let image_store = ImageStore::open(&images_dir)?;
+    let rt = Arc::new(SimulatedContainerRuntime::open(tmp.path().join("runtime"))?);
+    let cri = KestrelCriService::new(
+        image_store.clone(),
+        RuntimeBackend::Simulated(rt),
+        tmp.path().join("cri"),
+        true,
+    );
+    let name = "myreg.io/acme/app:latest";
+    seed_image_metadata(&images_dir, name, &format!("sha256:{}", "1".repeat(64)))?;
+    let image: kestrel_oci::ImageRef = name.parse()?;
+    let mut meta = image_store.get_image(&image)?;
+    for (user, uid, username) in [
+        (None, None, ""),
+        (Some(""), None, ""),
+        (Some("1000"), Some(1000), ""),
+        (Some("1000:1001"), Some(1000), ""),
+        (Some("0"), Some(0), ""),
+        (Some("nobody"), None, "nobody"),
+        (Some("app:logs"), None, "app"),
+    ] {
+        meta.config.user = user.map(str::to_string);
+        image_store.save_image_metadata(&image, &meta)?;
+        let request = ListImagesRequest::default();
+        let listed = ImageService::list_images(&cri, tonic::Request::new(request)).await?;
+        let images = listed.into_inner().images;
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].uid.map(|uid| uid.value), uid, "{user:?}");
+        assert_eq!(images[0].username, username, "{user:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cri_find_image_matches_short_names_and_strips_tag_from_repo_digests(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;

@@ -35,6 +35,16 @@ fn formats_and_escapes_mount_options() -> Result<(), OverlayError> {
 }
 
 #[test]
+fn a_repeated_layer_is_mounted_once() -> Result<(), OverlayError> {
+    let layers = ["/empty", "/top", "/empty", "/base", "/top"];
+    let layout = OverlayLayout::new("/c".into(), layers.map(PathBuf::from).to_vec());
+    let options = layout.build_mount_options()?;
+    let lower = options.split(',').next();
+    assert_eq!(lower, Some("lowerdir=/empty:/top:/base"));
+    Ok(())
+}
+
+#[test]
 fn simulated_overlay_handles_overrides_and_whiteouts() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let base_layer = tmp.path().join("layer_base");

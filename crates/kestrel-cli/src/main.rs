@@ -197,7 +197,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // The image's files must stay until the container is recorded.
             let hold = image_store.hold().await?;
             let meta = match image_store.get_image(&img_ref) {
-                Ok(m) => m,
+                Ok(m) => image_store.renew_layers(m),
                 Err(_) => {
                     let client = RegistryClient::new().with_insecure_http(insecure_http);
                     client.pull_image(&img_ref, &image_store).await?

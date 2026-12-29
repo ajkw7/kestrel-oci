@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,6 +7,10 @@ use crate::OverlayError;
 
 pub const WHITEOUT_PREFIX: &str = ".wh.";
 pub const OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
+
+/// How long the options for `mount(2)` can be: a page with the NUL at their end. The smallest page counts.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MAX_MOUNT_DATA: usize = 4095;
 
 /// Directory layout for a container's OverlayFS mount.
 ///
@@ -43,17 +48,37 @@ impl OverlayLayout {
     /// Build the Linux kernel `mount(2)` option string for `overlay`.
     ///
     /// Example: `lowerdir=/layers/top:/layers/base,upperdir=/c/upper,workdir=/c/work`
+    ///
+    /// The kernel refuses to use a layer twice, as some images do. Only the topmost one counts then, as it
+    /// hides or repeats everything that the others do.
     pub fn build_mount_options(&self) -> Result<String, OverlayError> {
         self.validate()?;
+        let mut seen = BTreeSet::new();
         let lowers = self
             .lower_dirs
             .iter()
+            .filter(|dir| seen.insert(*dir))
             .map(|p| escape_mount_path(p))
             .collect::<Vec<_>>()
             .join(":");
         let upper = escape_mount_path(&self.upper_dir);
         let work = escape_mount_path(&self.work_dir);
         Ok(format!("lowerdir={lowers},upperdir={upper},workdir={work}"))
+    }
+
+    /// The same layout with other names for its layers, as the kernel does not take more than
+    /// `MAX_MOUNT_DATA` bytes. `name` is called once for every layer that counts.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn rename_layers(
+        &self,
+        mut name: impl FnMut(&Path) -> Result<PathBuf, OverlayError>,
+    ) -> Result<Self, OverlayError> {
+        let mut seen = BTreeSet::new();
+        let layers = self.lower_dirs.iter().filter(|dir| seen.insert(*dir));
+        Ok(Self {
+            lower_dirs: layers.map(|dir| name(dir)).collect::<Result<_, _>>()?,
+            ..self.clone()
+        })
     }
 }
 
@@ -171,4 +196,36 @@ pub(crate) fn is_char_zero_zero(meta: &fs::Metadata) -> bool {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn is_char_zero_zero(_meta: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OverlayLayout, MAX_MOUNT_DATA};
+    use crate::OverlayError;
+    use std::path::PathBuf;
+
+    #[test]
+    fn as_many_layers_as_images_can_have_fit_with_short_names() -> Result<(), OverlayError> {
+        let store = "/var/lib/kestrel/images/layers";
+        let mut layers: Vec<PathBuf> = (0..127)
+            .map(|i| format!("{store}/{i:064x}-v5").into())
+            .collect();
+        layers.push(layers[0].clone());
+        let id = "a".repeat(64);
+        let base = format!("/var/lib/kestrel/runtime/containers/{id}/overlay");
+        let layout = OverlayLayout::new(base.into(), layers);
+        assert!(layout.build_mount_options()?.len() > MAX_MOUNT_DATA);
+
+        let mut fd = 1000;
+        let short = layout.rename_layers(|_| {
+            fd += 1;
+            Ok(format!("/proc/self/fd/{fd}").into())
+        })?;
+        assert_eq!(short.lower_dirs.len(), 127);
+        assert_eq!(short.lower_dirs[0], PathBuf::from("/proc/self/fd/1001"));
+        assert_eq!(short.upper_dir, layout.upper_dir);
+        let options = format!("{},userxattr", short.build_mount_options()?);
+        assert!(options.len() <= MAX_MOUNT_DATA, "{}", options.len());
+        Ok(())
+    }
 }

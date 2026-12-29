@@ -1,11 +1,12 @@
 use chrono::{DateTime, Utc};
 use kestrel_cgroups::{
-    default_device_rules, device_program, CgroupManager, CgroupStats, DeviceRule, ResourceLimits,
+    allows_all_devices, default_device_rules, device_program, CgroupManager, CgroupStats,
+    ResourceLimits,
 };
 use kestrel_overlayfs::{LinuxOverlayBackend, OverlayLayout, OverlayManager};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::os::unix::io::{AsRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -21,6 +22,7 @@ use crate::linux::overlay_mounts::OverlayMounts;
 use crate::linux::security::{ContainerSecurity, ProcessSecurity};
 use crate::linux::stream::Stream;
 use crate::linux::{namespaces, pause, pinned_ns, rootfs, syscall};
+use crate::log_files::{self, skip_hole};
 use crate::spec::{ContainerCreateConfig, ContainerStdio, NamespaceType, OciSpec};
 use crate::state::{ContainerStatus, OciState, StateStore};
 use crate::{
@@ -64,6 +66,7 @@ pub struct LinuxContainerRuntime {
     cgroup_manager: CgroupManager,
     overlay_manager: OverlayManager<LinuxOverlayBackend>,
     helper: Arc<Program>,
+    log_limit: Option<u64>,
 }
 
 impl LinuxContainerRuntime {
@@ -77,6 +80,30 @@ impl LinuxContainerRuntime {
             cgroup_manager,
             overlay_manager,
             helper: Arc::default(),
+            log_limit: None,
+        })
+    }
+
+    /// Keep only about the last `bytes` of stdout and of stderr of each new container, and lose what
+    /// came before. Containers of pods are left out, whose output goes to kubelet's log. Fails if the
+    /// file system cannot free the start of a file.
+    pub fn with_log_limit(self, bytes: u64) -> Result<Self, RuntimeError> {
+        if bytes == 0 {
+            return Err(RuntimeError::InvalidConfig(
+                "the limit for logs must be greater than 0".to_string(),
+            ));
+        }
+        let root = self.state_store.root();
+        log_files::check_support(root).map_err(|source| RuntimeError::Io {
+            path: format!(
+                "{} (a limit for logs needs a file system with holes)",
+                root.display()
+            ),
+            source,
+        })?;
+        Ok(Self {
+            log_limit: Some(bytes),
+            ..self
         })
     }
 
@@ -114,6 +141,7 @@ impl LinuxContainerRuntime {
         &self,
         id: &str,
         stdio: ContainerStdio,
+        log_limit: Option<u64>,
         fds: &mut Descriptors,
     ) -> Result<(MonitorEnds, InitEnds), RuntimeError> {
         let open_log = |path: PathBuf| {
@@ -148,6 +176,7 @@ impl LinuxContainerRuntime {
             stdio,
             output: None,
             logs,
+            log_limit,
             console: None,
             input: None,
             listener,
@@ -495,7 +524,12 @@ impl LinuxContainerRuntime {
         let enter = Self::preopen_existing_namespaces(&spec.linux.namespaces, &mut fds)?;
         let (monitor_streams, streams) = match stdio {
             Some(stdio) if exit_code.is_some() => {
-                let (monitor, init) = self.open_streams(&id, stdio, &mut fds)?;
+                // `kestreld` copies a pod's output, and frees what it has copied.
+                let is_pods = spec
+                    .annotations
+                    .contains_key("io.kubernetes.cri.sandbox-id");
+                let limit = self.log_limit.filter(|_| !is_pods);
+                let (monitor, init) = self.open_streams(&id, stdio, limit, &mut fds)?;
                 (Some(monitor), init)
             }
             Some(_) if !spec.process.terminal => {
@@ -581,7 +615,7 @@ impl LinuxContainerRuntime {
                 )?;
             }
 
-            restrict_devices(&id, &cgroup_dir, &spec.linux.device_rules);
+            restrict_devices(&id, &cgroup_dir, &spec)?;
             self.cgroup_manager.add_pid_at(&cgroup_dir, container_pid)?;
             set_oom_score_adj(container_pid, spec.process.oom_score_adj)?;
 
@@ -614,6 +648,8 @@ impl LinuxContainerRuntime {
             state.cgroup_path = Some(cgroup_dir);
             state.overlay_merged = overlay_merged;
             state.external_rootfs = external_rootfs;
+            // Commands in it get the same, see `start_exec`.
+            state.allow_privilege_escalation = external_rootfs && !spec.process.no_new_privileges;
             state.sandbox_id = sandbox_id;
             self.state_store.save(&state)?;
 
@@ -782,10 +818,17 @@ fn read_log_lossy(path: &Path) -> Result<String, RuntimeError> {
     if !path.exists() {
         return Ok(String::new());
     }
-    let bytes = fs::read(path).map_err(|source| RuntimeError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|mut file| {
+            let start = skip_hole(&file, 0);
+            file.seek(SeekFrom::Start(start))?;
+            file.read_to_end(&mut bytes)
+        })
+        .map_err(|source| RuntimeError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -915,21 +958,29 @@ fn open_dev_null() -> Result<OwnedFd, RuntimeError> {
 /// Limit the processes in a new cgroup to the devices that `rules` allow, and those that every
 /// container needs.
 ///
-/// Not being able to is no reason to stop, because the container is not safe by this alone: device
-/// nodes only work in `/dev`, and creating one there takes a capability that is not in the default
-/// set.
-fn restrict_devices(id: &str, cgroup_dir: &Path, rules: &[DeviceRule]) {
+/// Fails if that is not possible, as in runc, unless nothing is lost without the filter.
+fn restrict_devices(id: &str, cgroup_dir: &Path, spec: &OciSpec) -> Result<(), RuntimeError> {
     // Only the real root can load such programs, and nobody else can create device nodes.
     if !namespaces::in_initial_user_namespace() {
-        return;
+        return Ok(());
     }
-    let mut rules = rules.to_vec();
+    let mut rules = spec.linux.device_rules.clone();
     rules.extend(default_device_rules());
     let attached = open_cgroup(cgroup_dir)
         .and_then(|cgroup| syscall::attach_device_program(&cgroup, &device_program(&rules)));
-    if let Err(err) = attached {
-        tracing::warn!(container = %id, "running without a device cgroup: {err}");
+    let Err(err) = attached else {
+        return Ok(());
+    };
+    // In a user namespace that a user has made, there is only what that user may open anyway.
+    let is_users_own = !spec.linux.uid_mappings.is_empty() && syscall::effective_uid() != 0;
+    if is_users_own || allows_all_devices(&spec.linux.device_rules) {
+        tracing::warn!(container = %id, "running without a device filter: {err}");
+        return Ok(());
     }
+    Err(RuntimeError::InvalidState(format!(
+        "cannot restrict the devices of container '{id}', which needs cgroup v2 and a kernel with \
+         CONFIG_CGROUP_BPF: {err}"
+    )))
 }
 
 pub(super) fn open_cgroup(dir: &Path) -> Result<OwnedFd, RuntimeError> {
@@ -1022,7 +1073,7 @@ impl ContainerRuntime for LinuxContainerRuntime {
             return Err(RuntimeError::AlreadyExists(opts.id));
         }
 
-        let spec = OciSpec::load_from_bundle(&opts.bundle)?;
+        let spec = OciSpec::load_from_bundle_with(&opts.bundle, opts.allow_privilege_escalation)?;
         if spec
             .ignored_settings
             .iter()
@@ -1600,7 +1651,8 @@ impl LinuxContainerRuntime {
         }
 
         // The new process gets the container's identity and limits unless `spec` narrows them.
-        let container_spec = OciSpec::load_from_bundle(&state.bundle)?;
+        let container_spec =
+            OciSpec::load_from_bundle_with(&state.bundle, state.allow_privilege_escalation)?;
         let mut process = container_spec.process.clone();
         if let Some(uid) = spec.uid {
             process.uid = uid;
@@ -1687,10 +1739,11 @@ impl LinuxContainerRuntime {
         }));
         let child = self.helper.start(id, &request, fds)?;
 
-        if let Some(ref cg) = state.cgroup_path {
-            let _ = self.cgroup_manager.add_pid_at(cg, child);
-        }
-        let released = set_oom_score_adj(child, oom_score_adj)
+        let released = state
+            .cgroup_path
+            .as_ref()
+            .map_or(Ok(()), |cg| self.join_cgroup(cg, container_pid, child))
+            .and_then(|()| set_oom_score_adj(child, oom_score_adj))
             .and_then(|()| syscall::write_fd(go_w.as_raw_fd(), &[1u8]));
         drop(go_w);
         if let Err(err) = released {
@@ -1698,6 +1751,23 @@ impl LinuxContainerRuntime {
             return Err(err);
         }
         Ok(child)
+    }
+
+    /// Put process `pid` into the container's cgroup `dir`.
+    fn join_cgroup(&self, dir: &Path, container_pid: u32, pid: u32) -> Result<(), RuntimeError> {
+        let Err(err) = self.cgroup_manager.add_pid_at(dir, pid) else {
+            return Ok(());
+        };
+        // A container that manages cgroups itself, such as one with systemd, has moved its processes to
+        // cgroups below, and then the kernel lets none into this one.
+        let current = fs::read_to_string(format!("/proc/{container_pid}/cgroup"))
+            .ok()
+            .and_then(|cgroup| self.cgroup_manager.cgroup_within(dir, &cgroup))
+            .filter(|current| current != dir);
+        match current {
+            Some(current) => Ok(self.cgroup_manager.add_pid_at(&current, pid)?),
+            None => Err(err.into()),
+        }
     }
 }
 

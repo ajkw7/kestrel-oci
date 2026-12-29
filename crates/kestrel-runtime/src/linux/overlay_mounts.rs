@@ -66,10 +66,12 @@ impl OverlayMounts {
         let of = |mounts: &mut dyn Iterator<Item = &Overlay>| -> Vec<PathBuf> {
             mounts.flat_map(|m| m.lower_dirs.clone()).collect()
         };
+        // Overlays with many layers are mounted through descriptors, which say nothing later.
+        let is_known = |dirs: &Vec<PathBuf>| !dirs.iter().any(|dir| dir.starts_with("/proc"));
         if self.complete {
             // Whichever is the container's. If it is not mounted, as after a reboot, nothing will ever
             // mount it again.
-            return Some(of(&mut self.mounts.iter()));
+            return Some(of(&mut self.mounts.iter())).filter(is_known);
         }
         // Another daemon may have meant something else by a relative path.
         let upper_dir = overlay.join("upper");
@@ -77,7 +79,7 @@ impl OverlayMounts {
             .mounts
             .iter()
             .filter(|m| upper_dir.is_absolute() && m.upper_dir == upper_dir));
-        Some(dirs).filter(|dirs| !dirs.is_empty())
+        Some(dirs).filter(|dirs| !dirs.is_empty() && is_known(dirs))
     }
 }
 
@@ -207,6 +209,15 @@ mod tests {
         found.complete = true;
         let all = [a[0], a[1], "/s/with\\:colon, x"];
         assert_eq!(of(&found, "/s/containers/c/overlay"), dirs(&all));
+        found.mounts.insert(Overlay {
+            upper_dir: "/s/containers/d/overlay/upper".into(),
+            lower_dirs: vec!["/proc/self/fd/9".into()],
+        });
+        assert_eq!(of(&found, "/s/containers/c/overlay"), None);
+        found.complete = false;
+        assert_eq!(of(&found, "/s/containers/d/overlay"), None);
+        assert_eq!(of(&found, "/s/containers/a/overlay"), dirs(&a));
+        found.complete = true;
         found.mounts.clear();
         assert_eq!(of(&found, "/s/containers/c/overlay"), dirs(&[]));
     }

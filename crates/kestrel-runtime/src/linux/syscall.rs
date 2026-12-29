@@ -1,13 +1,13 @@
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -541,9 +541,22 @@ impl Command {
         let argv = pointers(&self.args);
         let envp = pointers(&self.env);
         // Rust ignores SIGPIPE, and programs would inherit that: `yes | head` would not end quietly.
-        // SAFETY: restores a default action, and an empty set of blocked signals.
+        // SAFETY: restores default actions, and an empty set of blocked signals. `default` is at least as
+        // large as the kernel's `sigaction`, whose set of signals has 8 bytes.
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            // A newer glibc can leave its internal signals ignored in programs it starts, such as this
+            // one. Its `signal` refuses them, so the kernel is asked: all zeroes are the default action.
+            let default = [0u64; 4];
+            for signal in [32, 33] {
+                libc::syscall(
+                    libc::SYS_rt_sigaction,
+                    signal as libc::c_int,
+                    default.as_ptr(),
+                    ptr::null_mut::<u64>(),
+                    size_of::<u64>(),
+                );
+            }
             let mut none: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut none);
             libc::sigprocmask(libc::SIG_SETMASK, &none, ptr::null_mut());
@@ -971,6 +984,116 @@ pub fn open_at(directory: &OwnedFd, path: &CStr, mode: libc::c_int) -> Result<Fi
         }
         Ok(File::from_raw_fd(fd))
     }
+}
+
+/// Refer to the file at `path`, and to the mount that it is on, without opening the file itself.
+pub fn open_path(path: &Path) -> Result<OwnedFd, RuntimeError> {
+    let path_c = path_to_cstring(path)?;
+    // SAFETY: `path_c` ends in NUL.
+    let fd = unsafe { libc::open(path_c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(RuntimeError::Syscall {
+            op: format!("open({})", path.display()),
+            source: io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: The descriptor is new and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Like `open_path` for `name` in `directory`. A link is not followed.
+pub fn open_path_at(directory: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
+    let name_c = CString::new(name.as_bytes())?;
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `name_c` ends in NUL.
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name_c.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The descriptor is new and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Where the link that `link` refers to leads.
+pub fn read_link(link: &OwnedFd) -> io::Result<PathBuf> {
+    let mut target = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: An empty path means `link` itself, and `target` has the given size.
+    let len = unsafe {
+        libc::readlinkat(
+            link.as_raw_fd(),
+            c"".as_ptr(),
+            target.as_mut_ptr().cast::<libc::c_char>(),
+            target.len(),
+        )
+    };
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    target.truncate(len as usize);
+    Ok(OsString::from_vec(target).into())
+}
+
+pub fn make_dir_at(directory: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    let name_c = CString::new(name.as_bytes())?;
+    // SAFETY: `name_c` ends in NUL.
+    match unsafe { libc::mkdirat(directory.as_raw_fd(), name_c.as_ptr(), 0o777) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Create an empty file. Fails if there is anything called `name`, also a link.
+pub fn make_file_at(directory: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    let name_c = CString::new(name.as_bytes())?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+    let mode: libc::c_uint = 0o666;
+    // SAFETY: `name_c` ends in NUL, and the mode has the type that a variadic argument needs.
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name_c.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    close_fd(fd);
+    Ok(())
+}
+
+/// Free the space of the first `end` bytes of `file`, whose size stays.
+pub fn punch_hole(file: &File, end: u64) -> io::Result<()> {
+    let end = libc::off64_t::try_from(end).map_err(io::Error::other)?;
+    let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    // SAFETY: `fallocate` takes scalar arguments, and the descriptor is open.
+    match unsafe { libc::fallocate64(file.as_raw_fd(), mode, 0, end) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The first position from `offset` on that is not in a hole. Fails if there is none.
+pub fn seek_data(file: &File, offset: u64) -> io::Result<u64> {
+    let offset = libc::off64_t::try_from(offset).map_err(io::Error::other)?;
+    // SAFETY: `lseek` takes scalar arguments, and the descriptor is open.
+    let found = unsafe { libc::lseek64(file.as_raw_fd(), offset, libc::SEEK_DATA) };
+    u64::try_from(found).map_err(|_| io::Error::last_os_error())
+}
+
+/// Fail if the working directory is not below the caller's root. A link to a descriptor in `/proc` can
+/// lead out of a container.
+pub fn check_working_dir() -> Result<(), RuntimeError> {
+    let mut path = vec![0u8; libc::PATH_MAX as usize];
+    // Not `getcwd`, as C libraries differ in what they make of a directory outside the root.
+    // SAFETY: `path` has the given size.
+    let len = unsafe { libc::syscall(libc::SYS_getcwd, path.as_mut_ptr(), path.len()) };
+    if len < 0 {
+        return Err(RuntimeError::Syscall {
+            op: "getcwd".to_string(),
+            source: io::Error::last_os_error(),
+        });
+    }
+    if path.first() != Some(&b'/') {
+        return Err(RuntimeError::InvalidConfig(
+            "the working directory is outside the container".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Fail unless `fd` is on a proc file system.
@@ -1409,7 +1532,10 @@ pub fn decode_wait_status(status: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_same_process, parse_start_time, process_start_time};
+    use super::{check_working_dir, is_same_process, parse_start_time, process_start_time};
+    use std::error::Error;
+    use std::ffi::OsStr;
+    use std::process::Command;
 
     #[test]
     fn start_time_is_found_after_any_program_name() {
@@ -1430,5 +1556,35 @@ mod tests {
         assert!(is_same_process(pid, started));
         assert!(!is_same_process(pid, started.map(|t| t + 1)));
         assert!(is_same_process(pid, None));
+    }
+
+    #[test]
+    fn a_working_directory_outside_the_root_is_noticed() -> Result<(), Box<dyn Error>> {
+        const INNER: &str = "KESTREL_TEST_NEW_ROOT";
+        let test = "linux::syscall::tests::a_working_directory_outside_the_root_is_noticed";
+        if std::env::var_os(INNER).is_some() {
+            let root = tempfile::tempdir()?;
+            std::env::set_current_dir("/")?;
+            check_working_dir()?;
+            std::os::unix::fs::chroot(root.path())?;
+            assert!(check_working_dir().is_err());
+            std::env::set_current_dir("/")?;
+            return Ok(check_working_dir()?);
+        }
+        let run = |program: &[&OsStr]| {
+            Command::new("unshare")
+                .args(["--user", "--map-root-user"])
+                .args(program)
+                .env(INNER, "1")
+                .status()
+        };
+        if !run(&["true".as_ref()]).is_ok_and(|s| s.success()) {
+            eprintln!("SKIPPED {test}: unprivileged user namespaces are not available");
+            return Ok(());
+        }
+        let exe = std::env::current_exe()?;
+        let args = ["--exact", test].map(OsStr::new);
+        assert!(run(&[exe.as_os_str(), args[0], args[1]])?.success());
+        Ok(())
     }
 }

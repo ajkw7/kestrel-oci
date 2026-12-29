@@ -15,10 +15,13 @@ use kestrel_runtime::{
 };
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -295,8 +298,8 @@ fn exit_codes_are_recorded() -> TestResult {
 fn security_settings_are_enforced() -> TestResult {
     in_namespaces("security_settings_are_enforced", |rt, tmp| {
         let script = "grep CapBnd /proc/self/status; ulimit -n; ulimit -Hn; \
-                      wc -c < /proc/timer_list; touch /proc/sys/kernel/domainname 2>&1; \
-                      echo x > /proc/sys/kernel/domainname; echo ready; exec sleep 60";
+                      wc -c < /proc/timer_list; \
+                      (echo x > /proc/sys/kernel/domainname) 2>&1; echo ready; exec sleep 60";
         let mut cfg = shell_container(tmp, "secure", script)?;
         cfg.security = SecurityConfig {
             cap_add: vec!["NET_RAW".to_string()],
@@ -347,6 +350,7 @@ fn bundle_containers_are_left_to_the_caller() -> TestResult {
             systemd_cgroup: false,
             inherit_stdio: false,
             no_pivot: false,
+            allow_privilege_escalation: false,
         })?;
         rt.start_container("bundled")?;
         wait_for_output(rt, "bundled", "ready")?;
@@ -389,6 +393,7 @@ fn bundle_containers_get_a_terminal_of_the_caller() -> TestResult {
                     systemd_cgroup: false,
                     inherit_stdio: true,
                     no_pivot: false,
+                    allow_privilege_escalation: false,
                 })?;
                 let pid: i32 = fs::read_to_string(&pid_file)?.parse()?;
                 assert_eq!(created.pid, u32::try_from(pid).ok());
@@ -607,6 +612,7 @@ fn bundles_run_with_their_security_settings_or_not_at_all() -> TestResult {
                     systemd_cgroup: false,
                     inherit_stdio: false,
                     no_pivot: false,
+                    allow_privilege_escalation: false,
                 }))
             };
             let none = || serde_json::json!({});
@@ -694,6 +700,92 @@ fn new_privileges_are_only_possible_on_request() -> TestResult {
                 assert!(out.starts_with(&expected), "{out}");
             }
             rt.delete_container(&id, true)?;
+        }
+        Ok(())
+    })
+}
+
+/// containerd leaves out `false`.
+#[test]
+fn bundles_without_the_setting_can_be_allowed_new_privileges() -> TestResult {
+    let test = "bundles_without_the_setting_can_be_allowed_new_privileges";
+    in_namespaces(test, |rt, tmp| {
+        const SHOW: &str = "grep NoNewPrivs /proc/self/status";
+        for (id, setting, allowed, expected) in [
+            ("default", None, false, 1),
+            ("allowed", None, true, 0),
+            ("strict", Some(true), true, 1),
+        ] {
+            let bundle = tmp.join(id);
+            fs::create_dir_all(bundle.join("rootfs"))?;
+            let cfg = shell_container(tmp, id, &format!("{SHOW}; echo ready; exec sleep 60"))?;
+            let spec = OciSpec::from_image_and_config(&cfg, bundle.join("rootfs"))?;
+            let mut json = serde_json::to_value(&spec)?;
+            json["process"]["noNewPrivileges"] = setting.into();
+            fs::write(bundle.join("config.json"), json.to_string())?;
+            rt.create_from_bundle(CreateFromBundleOpts {
+                id: id.to_string(),
+                bundle,
+                pid_file: None,
+                console_socket: None,
+                systemd_cgroup: false,
+                inherit_stdio: false,
+                no_pivot: false,
+                allow_privilege_escalation: allowed,
+            })?;
+            rt.start_container(id)?;
+            let expected = format!("NoNewPrivs:\t{expected}\n");
+            let out = wait_for_output(rt, id, "ready")?;
+            assert_eq!(out, format!("{expected}ready\n"), "{id}");
+            // Commands get the same, though they are started without the option.
+            let exec = ExecSpec {
+                args: ["/bin/sh", "-c", SHOW].map(String::from).to_vec(),
+                ..ExecSpec::default()
+            };
+            let out = String::from_utf8(rt.exec_in_container(id, exec)?.stdout)?;
+            assert_eq!(out, expected, "{id}");
+            rt.delete_container(id, true)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn logs_can_be_limited() -> TestResult {
+    in_namespaces("logs_can_be_limited", |rt, tmp| {
+        const MIB: u64 = 1 << 20;
+        let rt = match rt.clone().with_log_limit(2 * MIB) {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("SKIPPED logs_can_be_limited: {err}");
+                return Ok(());
+            }
+        };
+        assert!(rt.clone().with_log_limit(0).is_err());
+        let script = "head -c 9437184 /dev/zero | tr '\\0' x; echo; echo short >&2; echo end";
+        for (id, sandbox) in [("limited", None), ("pods", Some("pod"))] {
+            let mut cfg = shell_container(tmp, id, script)?;
+            if let Some(pod) = sandbox {
+                let key = "io.kubernetes.cri.sandbox-id".to_string();
+                cfg.annotations.insert(key, pod.to_string());
+            }
+            rt.run_container(cfg)?;
+            wait_for_exit(&rt, id)?;
+            let logs = rt.container_logs(id)?;
+            assert!(logs.contains("xxx\nend\n"), "{id}");
+            let (out, err) = rt.container_log_paths(id)?;
+            assert_eq!(fs::metadata(&out)?.len(), 9 * MIB + 5);
+            assert_eq!(fs::read_to_string(err)?, "short\n");
+            if sandbox.is_none() {
+                // The limit and at most one step more.
+                let kept = logs.len() as u64;
+                assert!((2 * MIB..=3 * MIB + 6).contains(&kept), "{kept}");
+                assert!(!logs.contains('\0'));
+                assert!(fs::metadata(&out)?.blocks() * 512 < 4 * MIB);
+            } else {
+                assert!(logs.len() as u64 > 9 * MIB);
+            }
+            rt.delete_container(id, true)?;
         }
         Ok(())
     })
@@ -916,6 +1008,7 @@ fn nothing_runs_if_the_kernel_refuses_its_confinement() -> TestResult {
                     systemd_cgroup: false,
                     inherit_stdio: false,
                     no_pivot: false,
+                    allow_privilege_escalation: false,
                 })
             };
             let default_profile = ("apparmorProfile", "cri-containerd.apparmor.d");
@@ -1220,6 +1313,7 @@ fn init_does_not_outlive_a_failed_creation() -> TestResult {
             systemd_cgroup: false,
             inherit_stdio: false,
             no_pivot: false,
+            allow_privilege_escalation: false,
         });
         assert!(created.is_err());
         wait_until_gone(HELPER)
@@ -1237,7 +1331,7 @@ fn a_failed_creation_leaves_nothing_mounted() -> TestResult {
             let mounts = fs::read_to_string("/proc/self/mountinfo")?;
             let mounts: Vec<_> = mounts
                 .lines()
-                .filter(|m| m.contains("/containers/"))
+                .filter(|m| m.contains(&*containers.to_string_lossy()))
                 .collect();
             assert!(mounts.is_empty(), "after {err:?}: {mounts:?}");
             assert_eq!(
@@ -1836,11 +1930,146 @@ fn a_failed_bundle_creation_leaves_nothing() -> TestResult {
             systemd_cgroup: false,
             inherit_stdio: false,
             no_pivot: false,
+            allow_privilege_escalation: false,
         };
         let err = rt.create_from_bundle(opts).err().ok_or("it was created")?;
         assert!(err.to_string().contains("/no/such"), "{err}");
         assert!(!rt.state_store().container_dir("failed")?.exists());
         assert!(!Path::new("/sys/fs/cgroup/pods/failed").exists());
+        Ok(())
+    })
+}
+
+#[test]
+fn commands_do_not_run_outside_the_containers_cgroup() -> TestResult {
+    in_namespaces(
+        "commands_do_not_run_outside_the_containers_cgroup",
+        |rt, tmp| {
+            let state =
+                rt.run_container(shell_container(tmp, "web", "echo ready; exec sleep 60")?)?;
+            wait_for_output(rt, "web", "ready")?;
+            // Refuses to be written, also by root.
+            let procs = state.cgroup_path.ok_or("no cgroup")?.join("cgroup.procs");
+            fs::remove_file(&procs)?;
+            fs::create_dir(&procs)?;
+            let started = rt.exec_in_container("web", shell_exec("echo ran", false));
+            assert!(started.is_err(), "{started:?}");
+            fs::remove_dir(&procs)?;
+            rt.exec_in_container("web", shell_exec("true", false))?;
+            rt.delete_container("web", true)?;
+            Ok(())
+        },
+    )
+}
+
+#[allow(unsafe_code)]
+fn exchange(a: &CStr, b: &CStr) {
+    let (cwd, flags) = (libc::AT_FDCWD, libc::RENAME_EXCHANGE);
+    // SAFETY: both paths are NUL-terminated.
+    let rc = unsafe { libc::syscall(libc::SYS_renameat2, cwd, a.as_ptr(), cwd, b.as_ptr(), flags) };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// As another container that shares the volume could do.
+#[test]
+fn a_volume_that_changes_does_not_lead_mounts_to_the_host() -> TestResult {
+    in_namespaces(
+        "a_volume_that_changes_does_not_lead_mounts_to_the_host",
+        |rt, tmp| {
+            let volume = tmp.join("volume");
+            let host = tmp.join("host");
+            fs::create_dir_all(volume.join("dir"))?;
+            fs::create_dir(&host)?;
+            std::os::unix::fs::symlink(&host, volume.join("link"))?;
+            let name = |name| CString::new(volume.join(name).into_os_string().into_vec());
+            let (dir, link) = (name("dir")?, name("link")?);
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| -> TestResult {
+                scope.spawn(|| {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        exchange(&dir, &link);
+                    }
+                });
+                let run = || -> TestResult {
+                    for _ in 0..60 {
+                        let mut cfg = shell_container(tmp, "web", "true")?;
+                        cfg.mounts.push(volume_at(&volume, &["rbind"]));
+                        for i in 0..20 {
+                            cfg.mounts.push(MountSpec {
+                                destination: format!("/volume/dir/{i}"),
+                                fs_type: "tmpfs".to_string(),
+                                source: "tmpfs".to_string(),
+                                options: Vec::new(),
+                            });
+                        }
+                        // It may fail while the volume changes.
+                        if rt.create_container(cfg).is_ok() {
+                            rt.delete_container("web", true)?;
+                        }
+                        if fs::read_dir(&host)?.next().is_some() {
+                            return Err("something was created on the host".into());
+                        }
+                    }
+                    Ok(())
+                };
+                let result = run();
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                result
+            })
+        },
+    )
+}
+
+/// Bundles of containerd ask for `cgroup`, also on hosts that only have version 2.
+#[test]
+fn bundles_get_the_cgroups_of_version_2() -> TestResult {
+    in_namespaces("bundles_get_the_cgroups_of_version_2", |rt, tmp| {
+        let bundle = tmp.join("bundle");
+        fs::create_dir_all(bundle.join("rootfs"))?;
+        let script = "grep ' /sys/fs/cgroup ' /proc/self/mountinfo; echo ready; exec sleep 60";
+        let mut cfg = shell_container(tmp, "bundled", script)?;
+        cfg.namespaces.push(NamespaceType::Cgroup);
+        cfg.namespaces.dedup();
+        let spec = OciSpec::from_image_and_config(&cfg, bundle.join("rootfs"))?;
+        let mut json = serde_json::to_value(&spec)?;
+        let mounts = json["mounts"].as_array_mut().ok_or("no mounts")?;
+        mounts.retain(|mount| mount["destination"] != "/sys/fs/cgroup");
+        mounts.push(
+            serde_json::json!({ "destination": "/sys/fs/cgroup", "type": "cgroup",
+            "source": "cgroup", "options": ["nosuid", "noexec", "nodev", "relatime", "ro"] }),
+        );
+        fs::write(bundle.join("config.json"), json.to_string())?;
+        rt.create_from_bundle(CreateFromBundleOpts {
+            id: "bundled".to_string(),
+            bundle,
+            pid_file: None,
+            console_socket: None,
+            systemd_cgroup: false,
+            inherit_stdio: false,
+            no_pivot: false,
+            allow_privilege_escalation: false,
+        })?;
+        rt.start_container("bundled")?;
+        let out = wait_for_output(rt, "bundled", "ready")?;
+        assert!(out.contains(" - cgroup2 "), "{out}");
+        rt.kill_container("bundled", 9, false)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn images_can_have_many_layers() -> TestResult {
+    in_namespaces("images_can_have_many_layers", |rt, tmp| {
+        let mut cfg = shell_container(tmp, "web", "ls /layers | wc -l; echo ready; exec sleep 60")?;
+        for i in 0..126 {
+            let layer = tmp.join(format!("{i:064}"));
+            fs::create_dir_all(layer.join("layers"))?;
+            fs::write(layer.join("layers").join(i.to_string()), "")?;
+            cfg.image.lower_dirs.push(layer);
+        }
+        rt.run_container(cfg)?;
+        assert_eq!(wait_for_output(rt, "web", "ready")?, "126\nready\n");
+        rt.delete_container("web", true)?;
         Ok(())
     })
 }

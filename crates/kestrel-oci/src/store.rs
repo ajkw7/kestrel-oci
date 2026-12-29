@@ -1,4 +1,4 @@
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -59,9 +59,10 @@ impl ImageStore {
         let hex_part = Self::parse_sha256_hex(digest)?;
         // The suffix marks the extraction format. Directories without it were unpacked without
         // modes, owners, hardlinks or whiteouts, those with `-v2` without devices, FIFOs and file
-        // capabilities, and those with `-v3` may be incomplete after a power failure. New pulls do
-        // not reuse them.
-        Ok(self.root.join("layers").join(format!("{hex_part}-v4")))
+        // capabilities, those with `-v3` may be incomplete after a power failure, and those with
+        // `-v4` hold only the first of several gzip members. New pulls do not reuse them, and
+        // `renew_layers` replaces them.
+        Ok(self.root.join("layers").join(format!("{hex_part}-v5")))
     }
 
     pub(crate) fn ref_path(&self, image_ref: &ImageRef) -> PathBuf {
@@ -196,7 +197,8 @@ impl ImageStore {
 
         let mut reader = HashingReader::new(file);
         let extract_res = if gzip {
-            let decoder = GzDecoder::new(&mut reader);
+            // Several compressed parts in a row count as one, as pigz and eStargz write them.
+            let decoder = MultiGzDecoder::new(&mut reader);
             unpack_tar_safely(decoder, &tmp_dir)
         } else {
             unpack_tar_safely(&mut reader, &tmp_dir)
@@ -247,6 +249,11 @@ impl ImageStore {
         meta: &StoredImageMetadata,
     ) -> Result<(), OciError> {
         let _lock = self.lock_refs(true)?;
+        self.write_ref(image_ref, meta)
+    }
+
+    /// Needs the exclusive `lock_refs`.
+    fn write_ref(&self, image_ref: &ImageRef, meta: &StoredImageMetadata) -> Result<(), OciError> {
         let path = self.ref_path(image_ref);
         let plain_path = self.plain_path(image_ref);
         let is_taken = match read_ref(&plain_path) {
@@ -277,6 +284,11 @@ impl ImageStore {
 
     pub fn get_image(&self, image_ref: &ImageRef) -> Result<StoredImageMetadata, OciError> {
         let _lock = self.lock_refs(false)?;
+        self.read_image(image_ref)
+    }
+
+    /// Needs `lock_refs`.
+    fn read_image(&self, image_ref: &ImageRef) -> Result<StoredImageMetadata, OciError> {
         if let Some(meta) = read_ref(&self.ref_path(image_ref))? {
             return Ok(meta);
         }
@@ -285,6 +297,64 @@ impl ImageStore {
             None => None,
         };
         plain.ok_or_else(|| OciError::ImageNotFound(image_ref.to_string()))
+    }
+
+    /// Unpack the layers of an image again that an earlier version unpacked, as they may be incomplete.
+    /// Call this before a container is created from it, with a `StoreHold`. Later calls find the new
+    /// directories. A layer whose blob is missing or damaged stays as it is.
+    pub fn renew_layers(&self, mut meta: StoredImageMetadata) -> StoredImageMetadata {
+        if meta.lower_dirs.len() != meta.layer_digests.len() {
+            return meta;
+        }
+        let old = meta.clone();
+        // One list starts with the topmost layer and the other one with the base.
+        for (dir, digest) in meta.lower_dirs.iter_mut().rev().zip(&old.layer_digests) {
+            match self.layer_dir(digest) {
+                Ok(current) if current.file_name() != dir.file_name() => {}
+                _ => continue,
+            }
+            let renewed = self
+                .is_gzip_blob(digest)
+                .and_then(|gzip| self.extract_layer(digest, gzip));
+            match renewed {
+                Ok(renewed) => *dir = renewed,
+                Err(err) => tracing::warn!(
+                    image = %old.reference,
+                    "using a layer as an earlier version unpacked it, which may lack files; pull the image again to replace it: {err}"
+                ),
+            }
+        }
+        if meta.lower_dirs != old.lower_dirs {
+            if let Err(err) = self.replace_image_metadata(&old, &meta) {
+                tracing::warn!(image = %old.reference, "cannot record the renewed layers: {err}");
+            }
+        }
+        meta
+    }
+
+    /// The media type of a layer is not stored.
+    fn is_gzip_blob(&self, digest: &str) -> Result<bool, OciError> {
+        let path = self.blob_path(digest)?;
+        let mut start = Vec::new();
+        File::open(&path)
+            .and_then(|file| file.take(2).read_to_end(&mut start))
+            .map_err(|source| io_err(&path, source))?;
+        Ok(start == [0x1f, 0x8b])
+    }
+
+    /// Does nothing if the reference has been pulled again or removed meanwhile.
+    fn replace_image_metadata(
+        &self,
+        old: &StoredImageMetadata,
+        new: &StoredImageMetadata,
+    ) -> Result<(), OciError> {
+        let image_ref: ImageRef = old.reference.parse()?;
+        let _lock = self.lock_refs(true)?;
+        match self.read_image(&image_ref) {
+            Ok(current) if current == *old => self.write_ref(&image_ref, new),
+            Ok(_) | Err(OciError::ImageNotFound(_)) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     /// Look for an image that may have been pulled under another name. `None` if there is none.

@@ -6,13 +6,13 @@
 #![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
-use kestrel_cgroups::{rules_for_host_device, DeviceAccess, ResourceLimits};
+use kestrel_cgroups::{rules_for_host_device, DeviceAccess, DeviceRule, ResourceLimits};
 use kestrel_oci::store::unpack_tar_safely;
 use kestrel_oci::{ContainerConfig, Platform, SkippedItem, SkippedKind, StoredImageMetadata};
 use kestrel_overlayfs::{LinuxOverlayBackend, OverlayManager};
 use kestrel_runtime::{
     ContainerCreateConfig, ContainerRuntime, ContainerStatus, ContainerStdio, CreateFromBundleOpts,
-    ExecSpec, LinuxContainerRuntime, MountSpec, SeccompConfig, SecurityConfig,
+    ExecSpec, LinuxContainerRuntime, MountSpec, OciSpec, SeccompConfig, SecurityConfig,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -43,7 +43,8 @@ enum As {
     RealRoot,
 }
 
-/// Run `body` inside new namespaces, with a tmpfs in place of the cgroup hierarchy.
+/// Run `body` inside new namespaces, with a tmpfs in place of the cgroup hierarchy. For real root it is
+/// a cgroup of its own, as only there devices can be restricted.
 fn in_namespaces(test: &str, who: As, body: Body) -> TestResult {
     const INNER: &str = "KESTREL_TEST_IN_NAMESPACES";
     if std::env::var_os(INNER).is_some() {
@@ -62,7 +63,12 @@ fn in_namespaces(test: &str, who: As, body: Body) -> TestResult {
         As::NamespaceUser => "unshare --user --map-user=101 --map-group=102 --keep-caps --mount",
         _ => "",
     };
-    let script = format!("mount -t tmpfs cgroup /sys/fs/cgroup && exec {user} \"$@\"");
+    let cgroup = Path::new("/sys/fs/cgroup").join(format!("kestrel-{test}"));
+    let mount = match who {
+        As::RealRoot => format!("--bind {}", cgroup.display()),
+        _ => "-t tmpfs cgroup".to_string(),
+    };
+    let script = format!("mount {mount} /sys/fs/cgroup && exec {user} \"$@\"");
     let run = |program: &[&str]| {
         Command::new("unshare")
             .args(ids)
@@ -88,6 +94,7 @@ fn in_namespaces(test: &str, who: As, body: Body) -> TestResult {
             real,
             "{test} needs real root: see \"Tests that need root\" in the README"
         );
+        fs::create_dir_all(&cgroup)?;
     } else if !run(&["true"]).is_ok_and(|s| s.success()) {
         let what = match who {
             As::NamespaceRootWithIds => "newuidmap (package uidmap) or IDs in /etc/subuid",
@@ -99,8 +106,22 @@ fn in_namespaces(test: &str, who: As, body: Body) -> TestResult {
     let exe = std::env::current_exe()?;
     let exe = exe.to_str().ok_or("the test's path is not UTF-8")?;
     let status = run(&[exe, "--exact", test, "--nocapture", "--include-ignored"])?;
+    if who == As::RealRoot {
+        // Its processes have ended with their PID namespace.
+        remove_cgroups(&cgroup)?;
+    }
     assert!(status.success(), "{test} failed inside the namespaces");
     Ok(())
+}
+
+fn remove_cgroups(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_cgroups(&entry.path())?;
+        }
+    }
+    fs::remove_dir(dir)
 }
 
 /// An entry of a layer: a root-owned, empty file unless changed.
@@ -604,6 +625,7 @@ fn devices_do_not_work_in_the_root_filesystem() -> TestResult {
                 systemd_cgroup: false,
                 inherit_stdio: false,
                 no_pivot: false,
+                allow_privilege_escalation: false,
             })?;
             rt.start_container("bundle")?;
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -1031,8 +1053,6 @@ fn real_root_containers_can_only_open_the_usual_devices() -> TestResult {
             assert!(status.success(), "{program} {args:?}");
             Ok(())
         };
-        // The real hierarchy is below the tmpfs.
-        run("umount", &["/sys/fs/cgroup"])?;
         let nodes = tmp.join("nodes");
         fs::create_dir(&nodes)?;
         let dir = nodes.to_str().ok_or("the path is not UTF-8")?;
@@ -1067,4 +1087,96 @@ fn real_root_containers_can_only_open_the_usual_devices() -> TestResult {
         assert!(out.contains("No such device"), "{out}");
         Ok(())
     })
+}
+
+/// A program cannot be attached to a directory that is no cgroup.
+#[test]
+#[ignore = "needs real root"]
+fn real_root_containers_do_not_start_without_a_device_filter() -> TestResult {
+    let test = "real_root_containers_do_not_start_without_a_device_filter";
+    in_namespaces(test, As::RealRoot, |rt, tmp| {
+        let mounted = Command::new("mount")
+            .args(["-t", "tmpfs", "cgroup", "/sys/fs/cgroup"])
+            .status()?;
+        assert!(mounted.success());
+        let layer = tmp.join("layer");
+        fs::create_dir(&layer)?;
+        let mut container = shell_container("filtered", layer, None, "echo runs");
+        let err = rt
+            .run_container(container.clone())
+            .err()
+            .ok_or("it was created")?;
+        assert!(
+            err.to_string().contains("cannot restrict the devices"),
+            "{err}"
+        );
+        assert!(rt.inspect_container("filtered").is_err());
+
+        // One that may use all devices loses nothing.
+        container.device_rules = vec![DeviceRule {
+            allow: true,
+            kind: None,
+            major: None,
+            minor: None,
+            access: DeviceAccess::ALL,
+        }];
+        assert_eq!(output_of(rt, container)?, "runs\n");
+        Ok(())
+    })
+}
+
+/// A bundle with a user namespace of its own, whose process has another group besides its main one.
+fn check_groups_in_a_new_user_namespace(rt: &LinuxContainerRuntime, tmp: &Path) -> TestResult {
+    let bundle = tmp.join("bundle");
+    fs::create_dir_all(bundle.join("rootfs"))?;
+    let script = "grep Groups /proc/self/status; echo ready; exec sleep 60";
+    let cfg = shell_container("grouped", tmp.to_path_buf(), None, script);
+    let spec = OciSpec::from_image_and_config(&cfg, bundle.join("rootfs"))?;
+    let mut json = serde_json::to_value(&spec)?;
+    json["process"]["user"]["additionalGids"] = serde_json::json!([7]);
+    // The range of the first ID ends there in the namespace that this may run in.
+    let ids = serde_json::json!([{ "containerID": 0, "hostID": 0, "size": 1 },
+        { "containerID": 1, "hostID": 1, "size": 99 }]);
+    json["linux"]["uidMappings"] = ids.clone();
+    json["linux"]["gidMappings"] = ids;
+    let namespaces = json["linux"]["namespaces"].as_array_mut();
+    let namespaces = namespaces.ok_or("no namespaces")?;
+    namespaces.push(serde_json::json!({ "type": "user" }));
+    fs::write(bundle.join("config.json"), json.to_string())?;
+    rt.create_from_bundle(CreateFromBundleOpts {
+        id: "grouped".to_string(),
+        bundle,
+        pid_file: None,
+        console_socket: None,
+        systemd_cgroup: false,
+        inherit_stdio: false,
+        no_pivot: false,
+        allow_privilege_escalation: false,
+    })?;
+    rt.start_container("grouped")?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let out = loop {
+        let out = rt.container_logs("grouped")?;
+        if out.contains("ready") || Instant::now() > deadline {
+            break out;
+        }
+        sleep(Duration::from_millis(20));
+    };
+    rt.kill_container("grouped", 9, false)?;
+    assert_eq!(out, "Groups:\t7 \nready\n");
+    Ok(())
+}
+
+#[test]
+fn groups_work_in_a_new_user_namespace() -> TestResult {
+    let test = "groups_work_in_a_new_user_namespace";
+    let body = check_groups_in_a_new_user_namespace;
+    in_namespaces(test, As::NamespaceRootWithIds, body)
+}
+
+#[test]
+#[ignore = "needs real root"]
+fn real_root_groups_work_in_a_new_user_namespace() -> TestResult {
+    let test = "real_root_groups_work_in_a_new_user_namespace";
+    in_namespaces(test, As::RealRoot, check_groups_in_a_new_user_namespace)
 }

@@ -4,6 +4,7 @@
 //! CRI wants one file with a time, stream and tag in front of every line.
 
 use chrono::{SecondsFormat, Utc};
+use kestrel_runtime::log_files::{free_start, skip_hole};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -13,6 +14,10 @@ use std::path::{Path, PathBuf};
 const MAX_LINE: usize = 16 * 1024;
 /// How much of each stream is copied at once.
 const MAX_READ: u64 = 1024 * 1024;
+/// How much of what has been copied stays in the runtime's files, for clients that attach.
+const KEEP: u64 = 16 * 1024 * 1024;
+/// Space is freed in steps of this size, a multiple of any block size.
+const FREE_STEP: u64 = 1024 * 1024;
 
 /// How far the runtime's files have been copied.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,15 +47,18 @@ impl LogCopier {
         let time = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
         let mut entries = Vec::new();
         let mut more = false;
+        let mut freeable = Vec::new();
         for (path, name, offset) in [
             (&self.stdout, "stdout", &mut position.stdout),
             (&self.stderr, "stderr", &mut position.stderr),
         ] {
-            let data = read_from(path, *offset)?;
+            let copied_before = *offset;
+            let data = read_from(path, offset)?;
             let full = data.len() as u64 == MAX_READ;
             more |= full;
             let prefix = format!("{time} {name}");
             *offset += append_entries(&mut entries, &prefix, &data, finished && !full) as u64;
+            freeable.extend(newly_freeable(copied_before, *offset).map(|end| (path, end)));
         }
         if !entries.is_empty() {
             self.open_target()?.write_all(&entries)?;
@@ -61,6 +69,12 @@ impl LogCopier {
             }
             fs::write(&tmp, serde_json::to_vec(&position)?)?;
             fs::rename(&tmp, &self.position)?;
+        }
+        for (path, end) in freeable {
+            // Not possible everywhere, and then the files keep growing.
+            if let Err(err) = free_start(path, end) {
+                tracing::debug!("cannot free the start of {}: {err}", path.display());
+            }
         }
         Ok(more)
     }
@@ -78,11 +92,20 @@ impl LogCopier {
     }
 }
 
-fn read_from(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
+/// Up to where the space of a file can be freed now that it has been copied up to `after`. `None` if that
+/// is no more than when it was copied up to `before`.
+fn newly_freeable(before: u64, after: u64) -> Option<u64> {
+    let end = |copied: u64| copied.saturating_sub(KEEP) / FREE_STEP * FREE_STEP;
+    Some(end(after)).filter(|new| *new > end(before))
+}
+
+/// Read what follows `offset`, which moves on if that has been freed.
+fn read_from(path: &Path, offset: &mut u64) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     match File::open(path) {
         Ok(mut file) => {
-            file.seek(SeekFrom::Start(offset))?;
+            *offset = skip_hole(&file, *offset);
+            file.seek(SeekFrom::Start(*offset))?;
             file.take(MAX_READ).read_to_end(&mut data)?;
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -113,7 +136,7 @@ fn append_entries(entries: &mut Vec<u8>, prefix: &str, data: &[u8], at_end: bool
 
 #[cfg(test)]
 mod tests {
-    use super::{append_entries, LogCopier, MAX_LINE};
+    use super::{append_entries, newly_freeable, LogCopier, FREE_STEP, KEEP, MAX_LINE};
     use std::error::Error;
     use std::fs;
     use std::io::Write;
@@ -144,6 +167,51 @@ mod tests {
             (format!("T stdout F {x}\n"), MAX_LINE + 1)
         );
         assert_eq!(entries(&long[..MAX_LINE], false), (String::new(), 0));
+    }
+
+    #[test]
+    fn only_what_was_copied_long_ago_is_freed() {
+        assert_eq!(newly_freeable(0, KEEP + FREE_STEP - 1), None);
+        assert_eq!(newly_freeable(0, KEEP + FREE_STEP), Some(FREE_STEP));
+        // The end is a multiple of the step, and each one is freed once.
+        assert_eq!(
+            newly_freeable(KEEP, KEEP + 3 * FREE_STEP + 5),
+            Some(3 * FREE_STEP)
+        );
+        let copied = KEEP + 3 * FREE_STEP;
+        assert_eq!(newly_freeable(copied, copied + FREE_STEP - 1), None);
+        assert_eq!(newly_freeable(copied, copied), None);
+    }
+
+    #[test]
+    fn a_long_log_is_copied_completely() -> Result<(), Box<dyn Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let copier = LogCopier {
+            stdout: tmp.path().join("out"),
+            stderr: tmp.path().join("err"),
+            target: tmp.path().join("0.log"),
+            position: tmp.path().join("position.json"),
+        };
+        let line = [vec![b'x'; 9999], b"\n".to_vec()].concat();
+        let lines = (KEEP + 4 * FREE_STEP) as usize / line.len();
+        fs::write(&copier.stdout, line.repeat(lines))?;
+        while copier.copy(false)? {}
+        let copied = fs::read_to_string(&copier.target)?;
+        assert_eq!(copied.lines().count(), lines);
+        assert!(copied
+            .lines()
+            .all(|l| l.ends_with('x') && !l.contains('\0')));
+        let size = (lines * line.len()) as u64;
+        assert_eq!(fs::metadata(&copier.stdout)?.len(), size);
+
+        // Without a position, it starts with what is left.
+        fs::remove_file(&copier.position)?;
+        fs::remove_file(&copier.target)?;
+        while copier.copy(false)? {}
+        let copied = fs::read(&copier.target)?;
+        assert!(!copied.contains(&0));
+        assert!(copied.len() as u64 > KEEP);
+        Ok(())
     }
 
     #[test]

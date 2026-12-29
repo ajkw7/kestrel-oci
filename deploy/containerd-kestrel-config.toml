@@ -3,6 +3,10 @@
 #
 # Restart containerd afterward:
 #   sudo systemctl restart containerd
+#
+# Setuid programs and file capabilities give nothing in these containers. To let them work, set
+# KESTREL_ALLOW_PRIVILEGE_ESCALATION=1 in the environment of containerd's service, see "Security
+# settings" in the README.
 
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kestrel]
   runtime_type = "io.containerd.runc.v2"

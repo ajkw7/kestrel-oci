@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
@@ -171,21 +172,20 @@ pub fn in_initial_user_namespace() -> bool {
     maps.split_whitespace().eq(["0", "0", "4294967295"])
 }
 
-/// Write rootless `setgroups`, `uid_map`, and `gid_map` for a process in a new user namespace.
+/// Write `uid_map` and `gid_map` for a process in a new user namespace, and `setgroups` for a rootless one.
 pub fn write_user_namespace_maps(
     pid: u32,
     uid_maps: &[IdMapping],
     gid_maps: &[IdMapping],
 ) -> Result<(), RuntimeError> {
     let proc_dir = Path::new("/proc").join(pid.to_string());
-    let setgroups_path = proc_dir.join("setgroups");
-    if setgroups_path.exists() {
-        fs::write(&setgroups_path, "deny\n").map_err(|source| RuntimeError::Io {
-            path: setgroups_path.display().to_string(),
+    let deny_setgroups = || {
+        let path = proc_dir.join("setgroups");
+        fs::write(&path, "deny\n").map_err(|source| RuntimeError::Io {
+            path: path.display().to_string(),
             source,
-        })?;
-    }
-
+        })
+    };
     if !uid_maps.is_empty() {
         let content = format_id_map(uid_maps);
         let path = proc_dir.join("uid_map");
@@ -195,10 +195,23 @@ pub fn write_user_namespace_maps(
         })?;
     }
 
-    if !gid_maps.is_empty() {
+    if gid_maps.is_empty() {
+        // It could not work anyway.
+        deny_setgroups()?;
+    } else {
         let content = format_id_map(gid_maps);
         let path = proc_dir.join("gid_map");
-        fs::write(&path, content).map_err(|source| RuntimeError::Io {
+        let mut written = fs::write(&path, &content);
+        // Without privileges on the host, groups can only be mapped once `setgroups` is denied. For all
+        // others, that would keep the container from having any but its main group.
+        if written
+            .as_ref()
+            .is_err_and(|err| err.kind() == ErrorKind::PermissionDenied)
+        {
+            deny_setgroups()?;
+            written = fs::write(&path, &content);
+        }
+        written.map_err(|source| RuntimeError::Io {
             path: path.display().to_string(),
             source,
         })?;

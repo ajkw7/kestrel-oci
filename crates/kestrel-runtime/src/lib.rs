@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 
+pub mod log_files;
 mod rootfs_files;
 pub mod seccomp;
 pub mod simulated;
@@ -18,10 +19,10 @@ pub mod linux;
 pub use seccomp::{SeccompConfig, SeccompProfile};
 pub use simulated::SimulatedContainerRuntime;
 pub use spec::{
-    check_sysctls, load_process_json, oci_cpu_shares_to_weight, AppArmorConfig, CapabilitiesSpec,
-    ContainerCreateConfig, ContainerStdio, IdMapping, LinuxNamespace, LinuxSpec, MountSpec,
-    NamespaceType, OciSpec, ProcessSpec, Rlimit, RootSpec, SecurityConfig, OCI_RUNTIME_VERSION,
-    SHM_OPTIONS,
+    check_sysctls, load_process_json, oci_cpu_shares_to_weight, parse_oci_resources,
+    AppArmorConfig, CapabilitiesSpec, ContainerCreateConfig, ContainerStdio, IdMapping,
+    LinuxNamespace, LinuxSpec, MountSpec, NamespaceType, OciSpec, ProcessSpec, Rlimit, RootSpec,
+    SecurityConfig, OCI_RUNTIME_VERSION, SHM_OPTIONS,
 };
 pub use state::{ContainerStatus, OciState, StateStore};
 
@@ -47,6 +48,9 @@ pub struct CreateFromBundleOpts {
     pub systemd_cgroup: bool,
     pub inherit_stdio: bool,
     pub no_pivot: bool,
+    /// Take a bundle without `noNewPrivileges` as one with `false`, which is what the specification
+    /// means by it, instead of `true`.
+    pub allow_privilege_escalation: bool,
 }
 
 /// Process specification for executing a command inside a running container.
@@ -239,13 +243,50 @@ pub fn parse_signal(raw: &str) -> Result<i32, RuntimeError> {
         "TERM" => 15,
         "CHLD" | "CLD" => 17,
         "CONT" => 18,
+        "STKFLT" => 16,
         "STOP" => 19,
         "TSTP" => 20,
         "TTIN" => 21,
         "TTOU" => 22,
-        _ => return Err(RuntimeError::InvalidSignal(raw.to_string())),
+        "URG" => 23,
+        "XCPU" => 24,
+        "XFSZ" => 25,
+        "VTALRM" => 26,
+        "PROF" => 27,
+        "WINCH" => 28,
+        "IO" | "POLL" => 29,
+        "PWR" => 30,
+        "SYS" => 31,
+        _ => {
+            return parse_realtime_signal(name)
+                .ok_or_else(|| RuntimeError::InvalidSignal(raw.to_string()));
+        }
     };
     Ok(sig)
+}
+
+/// `RTMIN+3` and the like. C libraries keep the first two for themselves.
+fn parse_realtime_signal(name: &str) -> Option<i32> {
+    const RTMIN: i32 = 34;
+    const RTMAX: i32 = 64;
+    let offset = |rest: &str, sign: char| match rest {
+        "" => Some(0),
+        rest => {
+            let number = rest.strip_prefix(sign)?;
+            // `parse` would allow another sign.
+            let is_number = number.bytes().all(|b| b.is_ascii_digit());
+            number
+                .parse::<u8>()
+                .ok()
+                .filter(|_| is_number)
+                .map(i32::from)
+        }
+    };
+    let signal = match name.strip_prefix("RTMIN") {
+        Some(rest) => RTMIN + offset(rest, '+')?,
+        None => RTMAX - offset(name.strip_prefix("RTMAX")?, '-')?,
+    };
+    (RTMIN..=RTMAX).contains(&signal).then_some(signal)
 }
 
 #[derive(Debug, Error)]

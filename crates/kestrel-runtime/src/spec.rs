@@ -1,4 +1,4 @@
-use kestrel_cgroups::{DeviceAccess, DeviceKind, DeviceRule, ResourceLimits};
+use kestrel_cgroups::{DeviceAccess, DeviceKind, DeviceRule, IoDeviceLimit, ResourceLimits};
 use kestrel_oci::{resolve_command, StoredImageMetadata};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -41,7 +41,10 @@ impl LinuxNamespace {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdMapping {
+    /// The alias is how the OCI specification spells it.
+    #[serde(alias = "containerID")]
     pub container_id: u32,
+    #[serde(alias = "hostID")]
     pub host_id: u32,
     pub size: u32,
 }
@@ -607,11 +610,19 @@ impl OciSpec {
     /// Parse a standard OCI Runtime Spec (`config.json`) produced by `containerd`, `CRI-O`,
     /// `runc`, or Kestrel itself.
     pub fn from_oci_json(raw: &str) -> Result<Self, crate::RuntimeError> {
+        Self::from_oci_json_with(raw, false)
+    }
+
+    fn from_oci_json_with(
+        raw: &str,
+        allow_privilege_escalation: bool,
+    ) -> Result<Self, crate::RuntimeError> {
         let parsed: RawOciConfig = serde_json::from_str(raw)?;
-        let process = convert_raw_process(parsed.process);
+        let process = convert_raw_process(parsed.process, allow_privilege_escalation);
         let mut device_rules = convert_raw_device_rules(parsed.linux.resources.as_ref())?;
         device_rules.extend(parsed.linux.device_rules);
-        let resources = convert_raw_resources(parsed.linux.resources)?;
+        let resources = parsed.linux.resources.map(parse_oci_resources);
+        let resources = resources.transpose()?.unwrap_or_default();
         let (ignored_settings, refused_settings) = unsupported_settings(raw)?;
         Ok(Self {
             oci_version: parsed.oci_version,
@@ -669,13 +680,22 @@ impl OciSpec {
 
     /// Load `<bundle>/config.json` and resolve relative `root.path` against `bundle`.
     pub fn load_from_bundle(bundle: &std::path::Path) -> Result<Self, crate::RuntimeError> {
+        Self::load_from_bundle_with(bundle, false)
+    }
+
+    /// As `load_from_bundle`. With `allow_privilege_escalation`, `noNewPrivileges` is off if it is
+    /// missing, instead of on.
+    pub fn load_from_bundle_with(
+        bundle: &std::path::Path,
+        allow_privilege_escalation: bool,
+    ) -> Result<Self, crate::RuntimeError> {
         let config_path = bundle.join("config.json");
         let raw =
             std::fs::read_to_string(&config_path).map_err(|source| crate::RuntimeError::Io {
                 path: config_path.display().to_string(),
                 source,
             })?;
-        let mut spec = Self::from_oci_json(&raw)?;
+        let mut spec = Self::from_oci_json_with(&raw, allow_privilege_escalation)?;
         if spec.root.path.is_relative() {
             spec.root.path = bundle.join(&spec.root.path);
         }
@@ -1011,6 +1031,42 @@ struct RawOciResources {
     memory: Option<RawOciMemory>,
     #[serde(default)]
     pids: Option<RawOciPids>,
+    #[serde(default)]
+    hugepage_limits: Option<Vec<RawOciHugepageLimit>>,
+    #[serde(default, rename = "blockIO")]
+    block_io: Option<RawOciBlockIo>,
+    #[serde(default)]
+    unified: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawOciHugepageLimit {
+    page_size: String,
+    limit: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawOciBlockIo {
+    #[serde(default)]
+    weight: Option<u16>,
+    #[serde(default, rename = "weightDevice")]
+    weight_device: Option<Vec<serde_json::Value>>,
+    #[serde(default, rename = "throttleReadBpsDevice")]
+    throttle_read_bps_device: Option<Vec<RawOciThrottle>>,
+    #[serde(default, rename = "throttleWriteBpsDevice")]
+    throttle_write_bps_device: Option<Vec<RawOciThrottle>>,
+    #[serde(default, rename = "throttleReadIOPSDevice")]
+    throttle_read_iops_device: Option<Vec<RawOciThrottle>>,
+    #[serde(default, rename = "throttleWriteIOPSDevice")]
+    throttle_write_iops_device: Option<Vec<RawOciThrottle>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawOciThrottle {
+    major: u32,
+    minor: u32,
+    rate: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1021,6 +1077,10 @@ struct RawOciCpu {
     quota: Option<i64>,
     #[serde(default)]
     period: Option<u64>,
+    #[serde(default)]
+    cpus: Option<String>,
+    #[serde(default)]
+    mems: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1029,6 +1089,8 @@ struct RawOciMemory {
     limit: Option<i64>,
     #[serde(default)]
     swap: Option<i64>,
+    #[serde(default)]
+    reservation: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1045,7 +1107,7 @@ fn extract_uid_gid(p: &RawProcessSpec) -> (u32, u32) {
     }
 }
 
-fn convert_raw_process(raw: RawProcessSpec) -> ProcessSpec {
+fn convert_raw_process(raw: RawProcessSpec, allow_privilege_escalation: bool) -> ProcessSpec {
     let (uid, gid) = extract_uid_gid(&raw);
     ProcessSpec {
         terminal: raw.terminal,
@@ -1060,7 +1122,7 @@ fn convert_raw_process(raw: RawProcessSpec) -> ProcessSpec {
         gid,
         additional_gids: raw.user.map_or(raw.additional_gids, |u| u.additional_gids),
         // Container managers leave out `false`, so that only says that nobody asked.
-        no_new_privileges: raw.no_new_privileges.unwrap_or(true),
+        no_new_privileges: raw.no_new_privileges.unwrap_or(!allow_privilege_escalation),
         capabilities: raw.capabilities.unwrap_or_default(),
         rlimits: raw.rlimits,
         apparmor_profile: raw.apparmor_profile,
@@ -1121,13 +1183,9 @@ fn convert_raw_device_rules(
     raw.into_iter().map(convert).collect()
 }
 
-fn convert_raw_resources(
-    val: Option<serde_json::Value>,
-) -> Result<ResourceLimits, crate::RuntimeError> {
-    let Some(val) = val else {
-        return Ok(ResourceLimits::default());
-    };
-
+/// Read `linux.resources` of `config.json`, or the same object as `runc update` takes it. Devices are
+/// left to `convert_raw_device_rules`.
+pub fn parse_oci_resources(val: serde_json::Value) -> Result<ResourceLimits, crate::RuntimeError> {
     // Detect Kestrel's snake_case ResourceLimits format vs standard OCI format.
     if let Some(obj) = val.as_object() {
         if obj.contains_key("cpu_quota_us")
@@ -1135,55 +1193,158 @@ fn convert_raw_resources(
             || obj.contains_key("memory_max_bytes")
             || obj.contains_key("pids_max")
         {
-            if let Ok(limits) = serde_json::from_value::<ResourceLimits>(val) {
-                return Ok(limits);
-            }
-            return Ok(ResourceLimits::default());
+            return Ok(serde_json::from_value(val)?);
         }
     }
+    let oci: RawOciResources = serde_json::from_value(val)?;
 
-    let Ok(oci) = serde_json::from_value::<RawOciResources>(val) else {
-        return Ok(ResourceLimits::default());
+    // 0 stands for a value that is not set.
+    let limit = |raw: Option<i64>| match raw {
+        None | Some(0) => None,
+        Some(raw) => Some(u64::try_from(raw).unwrap_or(u64::MAX)),
     };
-
+    let list = |raw: Option<String>| {
+        raw.map(|list| list.trim().to_string())
+            .filter(|list| !list.is_empty())
+    };
     let mut limits = ResourceLimits::default();
     if let Some(cpu) = oci.cpu {
-        if let Some(shares) = cpu.shares {
-            if shares > 0 {
-                limits.cpu_weight = Some(oci_cpu_shares_to_weight(shares));
-            }
+        limits.cpu_weight = cpu
+            .shares
+            .filter(|shares| *shares > 0)
+            .map(oci_cpu_shares_to_weight);
+        limits.cpu_quota_us = limit(cpu.quota);
+        if let Some(period) = cpu.period.filter(|period| *period > 0) {
+            limits.cpu_period_us = period;
         }
-        if let Some(quota) = cpu.quota {
-            if quota == -1 {
-                limits.cpu_quota_us = Some(u64::MAX);
-            } else if quota > 0 {
-                limits.cpu_quota_us = Some(quota as u64);
-            }
-        }
-        if let Some(period) = cpu.period {
-            if period > 0 {
-                limits.cpu_period_us = period;
-            }
-        }
+        limits.cpuset_cpus = list(cpu.cpus);
+        limits.cpuset_mems = list(cpu.mems);
     }
+    limits.unified = oci.unified.unwrap_or_default();
     if let Some(mem) = oci.memory {
-        let mem_limit = mem.limit.unwrap_or(0);
-        if mem_limit == -1 {
-            limits.memory_max_bytes = Some(u64::MAX);
-        } else if mem_limit > 0 {
-            limits.memory_max_bytes = Some(mem_limit as u64);
+        limits.memory_max_bytes = limit(mem.limit);
+        limits.memory_swap_max_bytes =
+            kestrel_cgroups::swap_max_from_total(mem.swap.unwrap_or(0), mem.limit.unwrap_or(0))?;
+        // Memory that is protected when the host runs short. `memory.high` would slow the container down.
+        if let Some(reservation) = limit(mem.reservation) {
+            let value = match reservation {
+                u64::MAX => "max".to_string(),
+                bytes => bytes.to_string(),
+            };
+            let name = "memory.low".to_string();
+            limits.unified.entry(name).or_insert(value);
         }
-        let swap_total = mem.swap.unwrap_or(0);
-        limits.memory_swap_max_bytes = kestrel_cgroups::swap_max_from_total(swap_total, mem_limit)?;
     }
-    if let Some(pids) = oci.pids {
-        if let Some(limit) = pids.limit {
-            if limit == -1 {
-                limits.pids_max = Some(u64::MAX);
-            } else if limit > 0 {
-                limits.pids_max = Some(limit as u64);
-            }
+    limits.pids_max = limit(oci.pids.and_then(|pids| pids.limit));
+    for page in oci.hugepage_limits.unwrap_or_default() {
+        limits.hugepage_limits.insert(page.page_size, page.limit);
+    }
+    if let Some(io) = oci.block_io {
+        limits.io_weight = io.weight.filter(|weight| *weight > 0);
+        limits.io_limits = convert_raw_throttles(&io);
+        if io.weight_device.is_some_and(|devices| !devices.is_empty()) {
+            tracing::warn!("ignoring the block I/O weights for single devices");
         }
     }
     Ok(limits)
+}
+
+/// OCI has a list for each kind of limit, and cgroup v2 a line for each device.
+fn convert_raw_throttles(io: &RawOciBlockIo) -> Vec<IoDeviceLimit> {
+    type Limit = fn(&mut IoDeviceLimit) -> &mut Option<u64>;
+    let kinds: [(&Option<Vec<RawOciThrottle>>, Limit); 4] = [
+        (&io.throttle_read_bps_device, |limit| &mut limit.rbps),
+        (&io.throttle_write_bps_device, |limit| &mut limit.wbps),
+        (&io.throttle_read_iops_device, |limit| &mut limit.riops),
+        (&io.throttle_write_iops_device, |limit| &mut limit.wiops),
+    ];
+    let mut devices = BTreeMap::new();
+    for (list, limit) in kinds {
+        for throttle in list.iter().flatten() {
+            let (major, minor) = (throttle.major, throttle.minor);
+            let device = devices
+                .entry((major, minor))
+                .or_insert_with(|| IoDeviceLimit {
+                    major,
+                    minor,
+                    rbps: None,
+                    wbps: None,
+                    riops: None,
+                    wiops: None,
+                });
+            // As in cgroup v1, 0 stands for no limit. The kernel refuses it in cgroup v2.
+            let rate = Some(throttle.rate).filter(|rate| *rate > 0);
+            *limit(device) = rate.or(Some(u64::MAX));
+        }
+    }
+    devices.into_values().collect()
+}
+
+/// What to mount for the mounts of type `cgroup`, which stands for cgroup v1 in the kernel but for any
+/// version in `config.json`.
+///
+/// A container with a cgroup namespace gets a file system of its own, which starts at its cgroup. For
+/// others, that would change the options of the host's, so they get the host's directory.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn cgroup_v2_mounts(spec: &OciSpec) -> Vec<MountSpec> {
+    let namespaces = &spec.linux.namespaces;
+    let has_namespace = namespaces
+        .iter()
+        .any(|n| n.ns_type == NamespaceType::Cgroup);
+    let translate = |mount: &MountSpec| {
+        let mut mount = mount.clone();
+        let is_bind = mount.options.iter().any(|o| o == "bind" || o == "rbind");
+        if mount.fs_type != "cgroup" || is_bind {
+            return mount;
+        }
+        if has_namespace {
+            mount.fs_type = "cgroup2".to_string();
+        } else {
+            mount.fs_type = "bind".to_string();
+            mount.source = "/sys/fs/cgroup".to_string();
+            mount.options.push("rbind".to_string());
+        }
+        mount
+    };
+    spec.mounts.iter().map(translate).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cgroup_v2_mounts, OciSpec};
+
+    #[test]
+    fn cgroup_mounts_are_those_of_version_2() -> Result<(), crate::RuntimeError> {
+        for (namespace, want) in [
+            ("cgroup", ("cgroup2", "cgroup", &["nosuid", "ro"][..])),
+            (
+                "pid",
+                ("bind", "/sys/fs/cgroup", &["nosuid", "ro", "rbind"][..]),
+            ),
+        ] {
+            let spec = OciSpec::from_oci_json(&format!(
+                r#"{{ "ociVersion": "1.0.2",
+                     "process": {{ "args": ["/bin/sh"] }},
+                     "root": {{ "path": "/r" }},
+                     "mounts": [
+                         {{ "destination": "/proc", "type": "proc", "source": "proc" }},
+                         {{ "destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
+                            "options": ["nosuid", "ro"] }},
+                         {{ "destination": "/v", "type": "cgroup", "source": "/x",
+                            "options": ["rbind"] }}
+                     ],
+                     "linux": {{ "namespaces": [{{ "type": "{namespace}" }}] }} }}"#
+            ))?;
+            let mounts = cgroup_v2_mounts(&spec);
+            assert_eq!([&mounts[0], &mounts[2]], [&spec.mounts[0], &spec.mounts[2]]);
+            let mount = &mounts[1];
+            assert_eq!(
+                (mount.fs_type.as_str(), mount.source.as_str()),
+                (want.0, want.1)
+            );
+            assert_eq!(mount.options, want.2);
+            assert_eq!(mount.destination, "/sys/fs/cgroup");
+        }
+        Ok(())
+    }
 }

@@ -240,6 +240,7 @@ impl ContainerRuntime for SimulatedContainerRuntime {
         state.cgroup_path = Some(cgroup_dir);
         state.overlay_merged = Some(spec.root.path);
         state.external_rootfs = true;
+        state.allow_privilege_escalation = opts.allow_privilege_escalation;
         state.sandbox_id = sandbox_id;
         self.state_store.save(&state)?;
         Ok(state)

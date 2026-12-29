@@ -493,7 +493,7 @@ impl Cni {
                 Value::Object(config).to_string().as_bytes(),
                 run.timeout,
             )
-            .map_err(&failed)?;
+            .map_err(failed)?;
         if status.success() {
             return Ok(stdout);
         }

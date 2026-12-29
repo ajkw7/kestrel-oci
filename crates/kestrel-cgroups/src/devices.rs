@@ -144,6 +144,24 @@ pub fn default_device_rules() -> Vec<DeviceRule> {
     rules
 }
 
+/// Whether `rules` allow everything, as those of a privileged container do, so that nothing is lost
+/// without a filter.
+pub fn allows_all_devices(rules: &[DeviceRule]) -> bool {
+    let mut allowed = 0;
+    for rule in rules.iter().rev() {
+        if !rule.allow {
+            return false;
+        }
+        if (rule.kind, rule.major, rule.minor) == (None, None, None) {
+            allowed |= rule.access.bits();
+        }
+        if allowed == DeviceAccess::ALL.bits() {
+            return true;
+        }
+    }
+    false
+}
+
 /// An eBPF instruction, as `struct bpf_insn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -311,6 +329,35 @@ mod tests {
             });
             rule.is_some_and(|rule| rule.allow)
         })
+    }
+
+    #[test]
+    fn only_rules_without_exceptions_allow_all_devices() {
+        let rule = |allow, major, access| DeviceRule {
+            allow,
+            kind: None,
+            major,
+            minor: None,
+            access,
+        };
+        let all = rule(true, None, DeviceAccess::ALL);
+        let nothing = rule(false, None, DeviceAccess::ALL);
+        let one = rule(true, Some(1), DeviceAccess::ALL);
+        let mknod = rule(true, None, DeviceAccess::MKNOD);
+        assert!(allows_all_devices(&[
+            nothing.clone(),
+            all.clone(),
+            one.clone()
+        ]));
+        for rules in [
+            vec![],
+            vec![nothing.clone(), one, mknod],
+            vec![all.clone(), rule(false, Some(8), DeviceAccess::MKNOD)],
+            vec![all, nothing],
+            default_device_rules(),
+        ] {
+            assert!(!allows_all_devices(&rules), "{rules:?}");
+        }
     }
 
     #[test]

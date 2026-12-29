@@ -690,6 +690,7 @@ message Image {
   repeated string repo_tags = 2;
   repeated string repo_digests = 3;
   uint64 size = 4;
+  Int64Value uid = 5;
   string username = 6;
   ImageSpec spec = 7;
   bool pinned = 8;

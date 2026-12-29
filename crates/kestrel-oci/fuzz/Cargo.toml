@@ -1,0 +1,25 @@
+[package]
+name = "kestrel-oci-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+kestrel-oci = { path = "..", default-features = false }
+libfuzzer-sys = "0.4"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+
+[[bin]]
+name = "unpack_layer"
+path = "fuzz_targets/unpack_layer.rs"
+test = false
+doc = false
+bench = false
+
+# Keeps the fuzzing dependencies and flags out of the main workspace.
+[workspace]

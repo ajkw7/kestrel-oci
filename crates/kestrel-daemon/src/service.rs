@@ -159,9 +159,12 @@ impl RuntimeService for KestrelRuntimeService {
         let hold = self.image_store.hold().await.map_err(oci_err_to_status)?;
         let store_lookup = self.image_store.clone();
         let img_ref_lookup = img_ref.clone();
-        let cached = tokio::task::spawn_blocking(move || store_lookup.get_image(&img_ref_lookup))
-            .await
-            .map_err(join_err_to_status)?;
+        let cached = tokio::task::spawn_blocking(move || {
+            let meta = store_lookup.get_image(&img_ref_lookup)?;
+            Ok::<_, OciError>(store_lookup.renew_layers(meta))
+        })
+        .await
+        .map_err(join_err_to_status)?;
 
         let image_meta = match cached {
             Ok(meta) => meta,

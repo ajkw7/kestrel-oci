@@ -172,6 +172,16 @@ fn only_an_explicit_no_turns_no_new_privileges_off() -> Result<(), Box<dyn std::
         let again = OciSpec::from_oci_json(&serde_json::to_string(&spec)?)?;
         assert_eq!(again.process.no_new_privileges, expected, "{setting}");
 
+        // On request, silence means no.
+        fs::write(tmp.path().join("config.json"), &raw)?;
+        for (allowed, strict) in [(false, expected), (true, setting.ends_with("true"))] {
+            let spec = OciSpec::load_from_bundle_with(tmp.path(), allowed)?;
+            assert_eq!(
+                spec.process.no_new_privileges, strict,
+                "{allowed} {setting}"
+            );
+        }
+
         // A command cannot turn it off, only on.
         let file = tmp.path().join("process.json");
         fs::write(&file, &process)?;
@@ -287,6 +297,7 @@ fn split_bundle_create_start_exec_kill_delete_preserves_rootfs(
         systemd_cgroup: false,
         inherit_stdio: false,
         no_pivot: false,
+        allow_privilege_escalation: false,
     })?;
     assert_eq!(created.status, ContainerStatus::Created);
     assert!(created.external_rootfs);
@@ -341,6 +352,18 @@ fn parses_posix_signals() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(parse_signal("9")?, 9);
     assert_eq!(parse_signal("0")?, 0);
     assert_eq!(parse_signal("HUP")?, 1);
+    // Stop signals of common images: Apache httpd, systemd and PHP-FPM.
+    assert_eq!(parse_signal("SIGWINCH")?, 28);
+    assert_eq!(parse_signal("SIGRTMIN+3")?, 37);
+    assert_eq!(parse_signal("SIGQUIT")?, 3);
+    assert_eq!(parse_signal("SIGPWR")?, 30);
+    assert_eq!(parse_signal("rtmin")?, 34);
+    assert_eq!(parse_signal("RTMAX-1")?, 63);
+    for invalid in [
+        "RTMIN+31", "RTMAX-31", "RTMIN-1", "RTMAX+1", "RTMIN3", "RTMIN++3",
+    ] {
+        assert!(parse_signal(invalid).is_err(), "{invalid}");
+    }
     assert!(parse_signal("BOGUS").is_err());
     assert!(parse_signal("99").is_err());
     Ok(())
@@ -489,6 +512,66 @@ fn names_bundle_settings_it_does_not_implement() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
+fn reads_all_resources_of_a_bundle() -> Result<(), Box<dyn std::error::Error>> {
+    let load = |resources: &str| {
+        OciSpec::from_oci_json(&format!(
+            r#"{{ "process": {{ "args": ["/bin/true"] }}, "root": {{ "path": "rootfs" }},
+                 "linux": {{ "resources": {resources} }} }}"#
+        ))
+        .map(|spec| spec.linux.resources)
+    };
+    let limits = load(
+        r#"{ "cpu": { "cpus": "0-3", "mems": "0", "shares": 1024 },
+             "memory": { "limit": 2000, "reservation": 1000, "swap": 3000 },
+             "pids": { "limit": -1 },
+             "hugepageLimits": [{ "pageSize": "2MB", "limit": 4194304 }],
+             "unified": { "memory.high": "1500" },
+             "blockIO": {
+                 "weight": 500, "weightDevice": null,
+                 "throttleReadBpsDevice": [{ "major": 8, "minor": 0, "rate": 100 }],
+                 "throttleWriteBpsDevice": [{ "major": 8, "minor": 16, "rate": 200 }],
+                 "throttleReadIOPSDevice": [{ "major": 8, "minor": 0, "rate": 300 }],
+                 "throttleWriteIOPSDevice": [{ "major": 8, "minor": 0, "rate": 0 }]
+             } }"#,
+    )?;
+    assert_eq!(limits.cpuset_cpus.as_deref(), Some("0-3"));
+    assert_eq!(limits.cpuset_mems.as_deref(), Some("0"));
+    assert_eq!(limits.memory_max_bytes, Some(2000));
+    assert_eq!(limits.memory_swap_max_bytes, Some(1000));
+    assert_eq!(limits.pids_max, Some(u64::MAX));
+    assert_eq!(limits.hugepage_limits["2MB"], 4_194_304);
+    assert_eq!(limits.unified["memory.high"], "1500");
+    assert_eq!(limits.unified["memory.low"], "1000");
+    assert_eq!(limits.io_weight, Some(500));
+    let lines: Vec<_> = limits
+        .io_limits
+        .iter()
+        .filter_map(kestrel_cgroups::IoDeviceLimit::to_cgroup_line)
+        .collect();
+    assert_eq!(lines, ["8:0 rbps=100 riops=300 wiops=max", "8:16 wbps=200"]);
+
+    // What the bundle says about a file of cgroup v2 comes first, and -1 is no limit.
+    let limits = load(r#"{ "memory": { "reservation": -1 }, "unified": { "memory.low": "7" } }"#)?;
+    assert_eq!(limits.unified["memory.low"], "7");
+    let limits = load(r#"{ "memory": { "reservation": -1 } }"#)?;
+    assert_eq!(limits.unified["memory.low"], "max");
+
+    // Go writes missing lists and objects as null.
+    for empty in [
+        "null",
+        "{}",
+        r#"{ "cpu": null, "memory": null, "pids": null, "hugepageLimits": null, "unified": null, "blockIO": null }"#,
+        r#"{ "cpu": { "cpus": "", "mems": "" }, "blockIO": { "throttleReadBpsDevice": null } }"#,
+    ] {
+        assert_eq!(load(empty)?, ResourceLimits::default(), "{empty}");
+    }
+    // A container must not run without the limits that were asked for.
+    assert!(load(r#"{ "memory": { "limit": "1Gi" } }"#).is_err());
+    assert!(load(r#"{ "cpu_period_us": "x" }"#).is_err());
+    Ok(())
+}
+
+#[test]
 fn reads_the_device_rules_of_a_bundle() -> Result<(), Box<dyn std::error::Error>> {
     let load = |devices: &str| {
         OciSpec::from_oci_json(&format!(
@@ -569,6 +652,7 @@ fn refuses_bundle_settings_someone_asked_for() -> Result<(), Box<dyn std::error:
             systemd_cgroup: false,
             inherit_stdio: false,
             no_pivot: false,
+            allow_privilege_escalation: false,
         }))
     };
     // What containerd puts on containers by itself must not keep them from running.

@@ -1234,12 +1234,22 @@ impl KestrelCriService {
         } else {
             vec![format!("{repo_name}@{}", meta.manifest_digest)]
         };
+        // Kubelet checks `runAsNonRoot` with these, and takes an image without either for root's.
+        let user = meta.config.user.as_deref().unwrap_or_default();
+        let user = user.split(':').next().unwrap_or_default();
+        let uid = user.parse::<u32>().ok();
         Image {
             id: meta.manifest_digest.clone(),
             repo_tags: vec![meta.reference.clone()],
             repo_digests,
             size: meta.total_size_bytes,
-            username: String::new(),
+            uid: uid.map(|uid| cri_v1::Int64Value {
+                value: i64::from(uid),
+            }),
+            username: match uid {
+                Some(_) => String::new(),
+                None => user.to_string(),
+            },
             spec: Some(ImageSpec {
                 image: meta.reference.clone(),
                 annotations: HashMap::new(),
@@ -1423,7 +1433,12 @@ impl KestrelCriService {
                 .stop_container(id, 0)
                 .map_err(|e| Status::internal(e.to_string()));
         }
-        let sig = stop_signal.and_then(|s| parse_signal(s).ok()).unwrap_or(15);
+        let sig = stop_signal.map_or(15, |signal| {
+            parse_signal(signal).unwrap_or_else(|err| {
+                tracing::warn!(container = id, "stopping with SIGTERM instead: {err}");
+                15
+            })
+        });
         if sig == 15 {
             return runtime
                 .stop_container(id, timeout)
@@ -1699,7 +1714,12 @@ impl RuntimeService for KestrelCriService {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         let img_meta = match self.find_image(&image_ref_str)? {
-            Some(m) => m,
+            Some(m) => {
+                let store = self.image_store.clone();
+                tokio::task::spawn_blocking(move || store.renew_layers(m))
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?
+            }
             None => {
                 let parsed = ImageRef::from_str(&image_ref_str)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;

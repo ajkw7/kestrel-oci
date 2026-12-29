@@ -8,6 +8,104 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::RuntimeError;
 
+/// A directory that stays the same one when others rename it or put a link in its place.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) trait Directory: Sized {
+    /// What is called `name` in this directory, if anything. Links are not followed.
+    fn open(&self, name: &std::ffi::OsStr) -> std::io::Result<Option<Entry<Self>>>;
+    /// Fails if there is anything called `name`, also a link.
+    fn create(&self, name: &std::ffi::OsStr, kind: FileKind) -> std::io::Result<()>;
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) enum Entry<D> {
+    Link(PathBuf),
+    Other(D),
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileKind {
+    Directory,
+    File,
+}
+
+/// Open `path` inside `root` and return it with the path that it has there. Links are followed as in
+/// `resolve_in_root`. Other containers can change a volume at the same time, so this goes from one
+/// open directory to the next, and never uses a path twice.
+///
+/// If `path` does not exist, it is created as `missing`, or this returns `None`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn open_in_root<D: Directory>(
+    root: D,
+    path: &str,
+    missing: Option<FileKind>,
+) -> Result<Option<(D, PathBuf)>, RuntimeError> {
+    /// More than a path has links. Others can keep removing what is created here.
+    const MAX_DETOURS: usize = 255;
+    let failed = |source| RuntimeError::Io {
+        path: path.to_string(),
+        source,
+    };
+    // The next name is the last one here.
+    let mut pending: Vec<OsString> = Vec::new();
+    let add = |pending: &mut Vec<OsString>, path: &Path| {
+        let names = path.components().rev().filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_owned()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        });
+        pending.extend(names);
+    };
+    add(&mut pending, Path::new(path));
+
+    let mut below: Vec<(D, OsString)> = Vec::new();
+    let mut detours = 0;
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            below.pop();
+            continue;
+        }
+        let dir = below.last().map_or(&root, |(dir, _)| dir);
+        match dir.open(&name).map_err(failed)? {
+            Some(Entry::Other(entry)) => {
+                below.push((entry, name));
+                continue;
+            }
+            Some(Entry::Link(target)) => {
+                if target.has_root() {
+                    below.clear();
+                }
+                add(&mut pending, &target);
+            }
+            None => {
+                let Some(kind) = missing else {
+                    return Ok(None);
+                };
+                let kind = if pending.is_empty() {
+                    kind
+                } else {
+                    FileKind::Directory
+                };
+                match dir.create(&name, kind) {
+                    Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => {
+                        return Err(failed(err));
+                    }
+                    // Look at it like at anything else, as it may have been replaced already.
+                    _ => pending.push(name),
+                }
+            }
+        }
+        detours += 1;
+        if detours > MAX_DETOURS {
+            return Err(failed(std::io::Error::other("too many symbolic links")));
+        }
+    }
+    let resolved = below.iter().map(|(_, name)| name).collect();
+    let entry = below.pop().map_or(root, |(entry, _)| entry);
+    Ok(Some((entry, resolved)))
+}
+
 /// Resolve `path` inside `root` the way the container will see it: links in the image, absolute
 /// ones included, are followed relative to `root` and cannot lead out of it. This runs before
 /// `pivot_root`, so following them normally would create files and mounts on the host.
@@ -213,6 +311,231 @@ mod tests {
         fs::remove_file(root.join("etc/passwd"))?;
         symlink(tmp.path().join("passwd"), root.join("etc/passwd"))?;
         assert!(resolve_user(&root, "evil").is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::{open_in_root, Directory, Entry, FileKind};
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString};
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    enum Inode {
+        Directory(BTreeMap<OsString, usize>),
+        File,
+        Link(PathBuf),
+    }
+
+    /// Done once, right after `name` was opened or created.
+    struct Swap {
+        name: &'static str,
+        on_create: bool,
+        link_to: &'static str,
+    }
+
+    #[derive(Default)]
+    struct Disk {
+        inodes: Vec<Inode>,
+        swap: Option<Swap>,
+    }
+
+    #[derive(Clone)]
+    struct Node {
+        disk: Rc<RefCell<Disk>>,
+        inode: usize,
+    }
+
+    impl Node {
+        /// Another container puts a link in place of `name`.
+        fn let_others_in(&self, name: &OsStr, created: bool) {
+            let mut disk = self.disk.borrow_mut();
+            let is_due = |swap: &Swap| swap.name == name && swap.on_create == created;
+            if disk.swap.as_ref().is_some_and(is_due) {
+                if let Some(swap) = disk.swap.take() {
+                    disk.inodes.push(Inode::Link(swap.link_to.into()));
+                    let link = disk.inodes.len() - 1;
+                    if let Inode::Directory(names) = &mut disk.inodes[self.inode] {
+                        names.insert(name.to_owned(), link);
+                    }
+                }
+            }
+        }
+
+        fn add(&self, name: &OsStr, inode: Inode) -> io::Result<()> {
+            let mut disk = self.disk.borrow_mut();
+            let new = disk.inodes.len();
+            match &mut disk.inodes[self.inode] {
+                Inode::Directory(names) if names.contains_key(name) => {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                Inode::Directory(names) => names.insert(name.to_owned(), new),
+                _ => return Err(io::ErrorKind::NotADirectory.into()),
+            };
+            disk.inodes.push(inode);
+            Ok(())
+        }
+
+        /// All paths below this one, links with their targets.
+        fn list(&self) -> Vec<String> {
+            let mut found = Vec::new();
+            let mut todo = vec![(String::new(), self.inode)];
+            let disk = self.disk.borrow();
+            while let Some((path, inode)) = todo.pop() {
+                match &disk.inodes[inode] {
+                    Inode::Directory(names) => {
+                        found.push(format!("{path}/"));
+                        for (name, inode) in names {
+                            todo.push((format!("{path}/{}", name.to_string_lossy()), *inode));
+                        }
+                    }
+                    Inode::File => found.push(path),
+                    Inode::Link(target) => found.push(format!("{path} -> {}", target.display())),
+                }
+            }
+            found.sort();
+            found
+        }
+    }
+
+    impl Directory for Node {
+        fn open(&self, name: &OsStr) -> io::Result<Option<Entry<Self>>> {
+            let inode = match &self.disk.borrow().inodes[self.inode] {
+                Inode::Directory(names) => names.get(name).copied(),
+                _ => return Err(io::ErrorKind::NotADirectory.into()),
+            };
+            let Some(inode) = inode else {
+                return Ok(None);
+            };
+            if let Inode::Link(target) = &self.disk.borrow().inodes[inode] {
+                return Ok(Some(Entry::Link(target.clone())));
+            }
+            self.let_others_in(name, false);
+            let disk = Rc::clone(&self.disk);
+            Ok(Some(Entry::Other(Self { disk, inode })))
+        }
+
+        fn create(&self, name: &OsStr, kind: FileKind) -> io::Result<()> {
+            self.add(
+                name,
+                match kind {
+                    FileKind::Directory => Inode::Directory(BTreeMap::new()),
+                    FileKind::File => Inode::File,
+                },
+            )?;
+            self.let_others_in(name, true);
+            Ok(())
+        }
+    }
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// A root with these directories and links.
+    fn root(dirs: &[&str], links: &[(&str, &str)]) -> Result<Node, Box<dyn std::error::Error>> {
+        let root = Node {
+            disk: Rc::default(),
+            inode: 0,
+        };
+        root.disk
+            .borrow_mut()
+            .inodes
+            .push(Inode::Directory(BTreeMap::new()));
+        for dir in dirs {
+            open_in_root(root.clone(), dir, Some(FileKind::Directory))?;
+        }
+        for (path, target) in links {
+            let path = Path::new(path);
+            let dir = path.parent().and_then(Path::to_str).unwrap_or_default();
+            let (dir, _) = open_in_root(root.clone(), dir, None)?.ok_or("no such directory")?;
+            let name = path.file_name().ok_or("no name")?;
+            dir.add(name, Inode::Link((*target).into()))?;
+        }
+        Ok(root)
+    }
+
+    #[test]
+    fn links_are_followed_inside_the_root() -> TestResult {
+        let root = root(
+            &["run/lock"],
+            &[
+                ("abs", "/run"),
+                ("run/up", "../../../.."),
+                ("chain", "abs/lock"),
+                ("dangling", "var/new"),
+                ("loop", "loop"),
+            ],
+        )?;
+        for (path, want) in [
+            ("/etc/hosts", "etc/hosts"),
+            ("/abs/secrets", "run/secrets"),
+            ("/run/up/etc/shadow", "etc/shadow"),
+            ("/chain/x", "run/lock/x"),
+            ("/../../etc", "etc"),
+            ("dangling", "var/new"),
+            ("/", ""),
+        ] {
+            let kind = Some(FileKind::Directory);
+            let (node, resolved) = open_in_root(root.clone(), path, kind)?.ok_or("missing")?;
+            assert_eq!(resolved, Path::new(want), "{path}");
+            let (same, _) = open_in_root(root.clone(), want, None)?.ok_or("missing")?;
+            assert_eq!(node.inode, same.inode, "{path}");
+        }
+        assert!(open_in_root(root.clone(), "/loop/x", None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_what_is_missing_is_created() -> TestResult {
+        let root = root(&["etc"], &[])?;
+        assert!(open_in_root(root.clone(), "etc/a/b", None)?.is_none());
+        assert_eq!(root.list(), ["/", "/etc/"]);
+        for _ in 0..2 {
+            open_in_root(root.clone(), "etc/a/b", Some(FileKind::File))?.ok_or("missing")?;
+            assert_eq!(root.list(), ["/", "/etc/", "/etc/a/", "/etc/a/b"]);
+        }
+        assert!(open_in_root(root.clone(), "etc/a/b/c", Some(FileKind::File)).is_err());
+        // As many directories as a path can have.
+        let deep = "d/".repeat(200);
+        assert!(open_in_root(root, &deep, Some(FileKind::Directory))?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn links_put_in_place_by_others_stay_inside_the_root() -> TestResult {
+        let swap = |on_create| Swap {
+            name: "sub",
+            on_create,
+            link_to: "/../../host",
+        };
+        // Between looking at the directory and using it.
+        let open = root(&["vol/sub"], &[])?;
+        open.disk.borrow_mut().swap = Some(swap(false));
+        let (dir, _) = open_in_root(open.clone(), "vol/sub", None)?.ok_or("missing")?;
+        let created = open_in_root(dir.clone(), "file", Some(FileKind::File))?;
+        assert!(created.is_some());
+        assert_eq!(dir.list(), ["/", "/file"]);
+        assert_eq!(open.list(), ["/", "/vol/", "/vol/sub -> /../../host"]);
+
+        // Between creating the directory and opening it.
+        let create = root(&["vol"], &[])?;
+        create.disk.borrow_mut().swap = Some(swap(true));
+        let found = open_in_root(create.clone(), "vol/sub/file", Some(FileKind::File))?;
+        assert_eq!(found.map(|(_, path)| path), Some("host/file".into()));
+        assert_eq!(
+            create.list(),
+            [
+                "/",
+                "/host/",
+                "/host/file",
+                "/vol/",
+                "/vol/sub -> /../../host"
+            ]
+        );
         Ok(())
     }
 }

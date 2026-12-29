@@ -1,12 +1,13 @@
 #![allow(unsafe_code)]
 
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use crate::options::OverlayLayout;
+use crate::options::{OverlayLayout, MAX_MOUNT_DATA};
 use crate::{OverlayBackend, OverlayError};
 
 /// Real Linux kernel OverlayFS backend using `mount(2)` and `umount2(2)`.
@@ -22,10 +23,30 @@ const MOUNT_FLAGS: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID;
 
 impl OverlayBackend for LinuxOverlayBackend {
     fn mount(&self, layout: &OverlayLayout) -> Result<(), OverlayError> {
-        let mut options = layout.build_mount_options()?;
-        if in_user_namespace() {
-            // `trusted.*` attributes cannot be set there, so layers use `user.overlay.*`.
-            options.push_str(",userxattr");
+        // `trusted.*` attributes cannot be set in one, so layers use `user.overlay.*`.
+        let suffix = if in_user_namespace() {
+            ",userxattr"
+        } else {
+            ""
+        };
+        let mut options = layout.build_mount_options()? + suffix;
+        // Open until the file system is mounted.
+        let mut layers = Vec::new();
+        if options.len() > MAX_MOUNT_DATA {
+            let short = layout.rename_layers(|dir| {
+                let layer = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+                    .open(dir)
+                    .map_err(|source| OverlayError::Io {
+                        path: dir.display().to_string(),
+                        source,
+                    })?;
+                let name = format!("/proc/self/fd/{}", layer.as_raw_fd());
+                layers.push(layer);
+                Ok(name.into())
+            })?;
+            options = short.build_mount_options()? + suffix;
         }
         let is_new = !layout.upper_dir.exists();
         for dir in [&layout.upper_dir, &layout.work_dir, &layout.merged_dir] {
